@@ -50,7 +50,7 @@ object NotificationHelper {
 
     fun buildActiveCallNotification(context: Context, peerName: String) =
         NotificationCompat.Builder(context, CHANNEL_CALLS)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_privatelink)
             .setContentTitle(peerName)
             .setContentText("Direct P2P call active (DTLS-SRTP)")
             .setOngoing(true)
@@ -60,7 +60,7 @@ object NotificationHelper {
 
     fun buildScreenShareNotification(context: Context) =
         NotificationCompat.Builder(context, CHANNEL_SCREEN_SHARE)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_privatelink)
             .setContentTitle("PrivateLink Screen Share")
             .setContentText("Streaming display directly over WebRTC P2P")
             .setOngoing(true)
@@ -70,7 +70,7 @@ object NotificationHelper {
 
     fun buildIncomingCallFullScreenNotification(context: Context, peerName: String) =
         NotificationCompat.Builder(context, CHANNEL_CALLS)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_privatelink)
             .setContentTitle("Incoming P2P call")
             .setContentText(peerName)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

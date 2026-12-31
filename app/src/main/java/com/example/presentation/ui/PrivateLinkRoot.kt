@@ -1,6 +1,14 @@
 package com.example.presentation.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.content.res.AssetManager
 import android.content.res.Configuration
+import android.content.res.Resources
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,15 +49,29 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.AppLanguage
 import com.example.core.ThemeMode
+import com.example.domain.CallMediaType
 import com.example.domain.PeerContact
 import com.example.presentation.ActiveCallUiState
 import com.example.presentation.PrivateLinkViewModel
 import com.example.ui.theme.PrivateLinkTheme
 import java.util.Locale
+
+/**
+ * Wraps the Activity context so [LocalContext.current] keeps the Activity wrapper chain intact
+ * (required for permission launchers, pickers, dialogs, and PiP) while serving localized strings.
+ */
+private class LocalizedContextWrapper(
+    base: Context,
+    private val localized: Context
+) : ContextWrapper(base) {
+    override fun getResources(): Resources = localized.resources
+    override fun getAssets(): AssetManager = localized.assets
+}
 
 private enum class MainTab(
     val labelRes: Int,
@@ -98,14 +120,48 @@ fun PrivateLinkRoot(
     }
     val isBengali = prefs.language == AppLanguage.BENGALI
 
-    // Live in-app locale switching for English / Bengali (বাংলা)
+    // Live in-app locale switching for English / Bengali (বাংলা) while preserving Activity Context.
     val baseContext = LocalContext.current
     val localizedContext = remember(baseContext, prefs.language) {
-        val locale = Locale(prefs.language.code)
+        val locale = Locale.forLanguageTag(prefs.language.code)
         Locale.setDefault(locale)
         val config = Configuration(baseContext.resources.configuration)
         config.setLocale(locale)
-        baseContext.createConfigurationContext(config)
+        val configCtx = baseContext.createConfigurationContext(config)
+        LocalizedContextWrapper(baseContext, configCtx)
+    }
+
+    var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(baseContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            pendingCallAction?.invoke()
+        } else {
+            viewModel.showNotice("Microphone permission is required for P2P calls.")
+        }
+        pendingCallAction = null
+    }
+
+    fun runWithCallPermissions(mediaType: CallMediaType, action: () -> Unit) {
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(baseContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (mediaType == CallMediaType.VIDEO &&
+                ContextCompat.checkSelfPermission(baseContext, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (needed.isEmpty()) {
+            action()
+        } else {
+            pendingCallAction = action
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -140,7 +196,11 @@ fun PrivateLinkRoot(
                 if (callState is ActiveCallUiState.Incoming) {
                     IncomingCallOverlay(
                         call = callState,
-                        onAccept = viewModel::acceptIncomingCall,
+                        onAccept = {
+                            runWithCallPermissions(callState.mediaType) {
+                                viewModel.acceptIncomingCall()
+                            }
+                        },
                         onReject = viewModel::rejectIncomingCall
                     )
                 } else if (callState is ActiveCallUiState.OutgoingOrActive) {
@@ -174,7 +234,11 @@ fun PrivateLinkRoot(
                                     viewModel.saveVoiceNote(liveContact.contactId, path, dur)
                                 },
                                 onDeleteMessage = viewModel::deleteMessage,
-                                onStartCall = { type -> viewModel.startCall(liveContact, type) },
+                                onStartCall = { type ->
+                                    runWithCallPermissions(type) {
+                                        viewModel.startCall(liveContact, type)
+                                    }
+                                },
                                 onOpenContactDetails = { subScreen = SubScreen.ContactDetail(liveContact) },
                                 onShowNotice = viewModel::showNotice
                             )
@@ -186,7 +250,11 @@ fun PrivateLinkRoot(
                                 contact = liveContact,
                                 onBack = { subScreen = SubScreen.None },
                                 onOpenChat = { subScreen = SubScreen.ChatDetail(liveContact) },
-                                onStartCall = { type -> viewModel.startCall(liveContact, type) },
+                                onStartCall = { type ->
+                                    runWithCallPermissions(type) {
+                                        viewModel.startCall(liveContact, type)
+                                    }
+                                },
                                 onToggleVerified = { viewModel.toggleContactVerified(liveContact) },
                                 onSaveEdit = { id, name, pub, note, ver ->
                                     viewModel.saveContact(id, name, pub, note, ver)

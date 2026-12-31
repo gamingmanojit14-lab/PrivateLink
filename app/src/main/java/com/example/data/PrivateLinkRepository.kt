@@ -173,11 +173,13 @@ class PrivateLinkRepository(
 
     /** Returns Pair(serverDerived12DigitUserId, base64DerSpkiEd25519PublicKey) for auth_start. */
     suspend fun getSignalingAuthIdentity(): Pair<String, String>? = withContext(Dispatchers.IO) {
-        val account = accountDao.getAccount() ?: return@withContext null
-        val rawPub = account.ed25519PublicHex.hexToBytes()
-        val spkiB64 = CryptoEngine.ed25519PublicKeyToSpkiBase64(rawPub)
-        val serverUserId = CryptoEngine.deriveContactIdFromEd25519Spki(rawPub)
-        serverUserId to spkiB64
+        runCatching {
+            val account = accountDao.getAccount() ?: return@runCatching null
+            val rawPub = account.ed25519PublicHex.hexToBytes()
+            val spkiB64 = CryptoEngine.ed25519PublicKeyToSpkiBase64(rawPub)
+            val serverUserId = CryptoEngine.deriveContactIdFromEd25519Spki(rawPub)
+            serverUserId to spkiB64
+        }.getOrNull()
     }
 
     /** Signs an Ed25519 server challenge strictly on-device without exposing the private key. */

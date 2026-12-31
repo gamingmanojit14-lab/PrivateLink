@@ -52,7 +52,8 @@ class PreferencesStore(private val context: Context) {
         UserPreferences(
             language = AppLanguage.fromCode(prefs[Keys.LANGUAGE]),
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
-            signalingServerUrl = prefs[Keys.SIGNALING_URL].orEmpty()
+            signalingServerUrl = prefs[Keys.SIGNALING_URL]?.takeIf { it.isNotBlank() }
+                ?: SignalingEndpoints.RENDER_WS_URL
         )
     }
 

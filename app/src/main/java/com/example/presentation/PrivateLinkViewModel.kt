@@ -308,7 +308,11 @@ class PrivateLinkViewModel(
                     is SignalingEvent.SdpOffer -> {
                         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@collect
                         if (event.callId.isBlank() || curr.callId == event.callId) {
-                            webrtc.createPeerConnection(isInitiator = false)
+                            val pc = webrtc.createPeerConnection(isInitiator = false)
+                            if (pc == null) {
+                                _transientNotice.value = "Direct P2P WebRTC unavailable on this device."
+                                return@collect
+                            }
                             webrtc.setRemoteDescription(
                                 type = SessionDescription.Type.OFFER,
                                 sdp = event.sdp,
@@ -318,9 +322,11 @@ class PrivateLinkViewModel(
                                             viewModelScope.launch {
                                                 signaling.sendSdpAnswer(event.fromUserId.ifBlank { curr.peerContactId }, curr.callId, answer.description)
                                             }
-                                        }
+                                        },
+                                        onError = { msg -> _transientNotice.value = msg }
                                     )
-                                }
+                                },
+                                onError = { msg -> _transientNotice.value = msg }
                             )
                         }
                     }
@@ -356,13 +362,19 @@ class PrivateLinkViewModel(
                     )
                     startCallTimer()
                     runCatching { audioManager.acquireCallAudioFocus() }
-                    webrtc.createPeerConnection(isInitiator = true)
+                    val pc = webrtc.createPeerConnection(isInitiator = true)
+                    if (pc == null) {
+                        _transientNotice.value = "Direct P2P WebRTC unavailable on this device."
+                        cleanupCallState(recordCall = true, direction = CallDirection.OUTGOING)
+                        return
+                    }
                     webrtc.createOffer(
                         onCreated = { offer ->
                             viewModelScope.launch {
                                 signaling.sendSdpOffer(curr.peerContactId, curr.callId, offer.description)
                             }
-                        }
+                        },
+                        onError = { msg -> _transientNotice.value = msg }
                     )
                 }
             }
@@ -762,7 +774,22 @@ class PrivateLinkViewModel(
             if (connState == SignalingConnectionState.DISCONNECTED || connState == SignalingConnectionState.ERROR) {
                 connectSignaling()
             }
-            signaling.sendCallInvite(contact.contactId, callId, mode)
+            var waitedMs = 0L
+            while (authState.value != SignalingAuthState.AUTHENTICATED && waitedMs < 12_000L) {
+                val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@launch
+                if (curr.callId != callId) return@launch
+                delay(250L)
+                waitedMs += 250L
+            }
+            val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@launch
+            if (curr.callId != callId) return@launch
+            if (authState.value == SignalingAuthState.AUTHENTICATED) {
+                _activeCall.value = curr.copy(statusNote = "Sending call_invite via Render…")
+                signaling.sendCallInvite(contact.contactId, callId, mode)
+            } else {
+                _transientNotice.value = "Signaling server not authenticated yet. Check Status tab."
+                cleanupCallState(recordCall = false, direction = CallDirection.OUTGOING)
+            }
         }
         startOutgoingTimeout(contact.contactId, callId)
     }

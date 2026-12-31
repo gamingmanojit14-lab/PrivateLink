@@ -696,7 +696,7 @@ class RenderWebSocketSignalingClient(
             if (expectedGen != null && expectedGen != activeGeneration.get()) return false
             activeWebSocket
         } ?: return false
-        return ws.send(payload.toString())
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
     }
 
     private fun startHeartbeatLoop(gen: Long) {
