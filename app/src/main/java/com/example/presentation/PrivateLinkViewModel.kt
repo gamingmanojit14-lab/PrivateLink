@@ -28,6 +28,7 @@ import com.example.security.CryptoEngine
 import com.example.security.DataChannelSessionCrypto
 import com.example.security.KeystoreCapabilities
 import com.example.security.LocalIdentityBundle
+import com.example.security.PairPipelineKey
 import com.example.security.PairingToken
 import com.example.signaling.CallControlEvent
 import com.example.signaling.HealthCheckResult
@@ -206,8 +207,10 @@ class PrivateLinkViewModel(
             }
         }
         webrtc.onDataChannelOpen = { callId ->
+            val curr = _activeCall.value
+            val peerId = (curr as? ActiveCallUiState.OutgoingOrActive)?.peerContactId.orEmpty()
             val session = dcCrypto?.takeIf { it.callId == callId }
-                ?: DataChannelSessionCrypto(callId).also { dcCrypto = it }
+                ?: newSessionCrypto(callId, peerId).also { dcCrypto = it }
             if (helloSentForCallId != callId) {
                 val hello = session.buildHelloPacket()
                 if (hello != null && webrtc.sendBinaryFrame(hello)) {
@@ -215,7 +218,6 @@ class PrivateLinkViewModel(
                     webrtc.updateE2eeStatus("Exchanging X25519 keys…")
                 }
             }
-            val curr = _activeCall.value
             if (curr is ActiveCallUiState.OutgoingOrActive && curr.callId == callId) {
                 val note = if (session.isReady) "Direct P2P active · E2EE DataChannel ready"
                 else "DataChannel OPEN · Negotiating X25519…"
@@ -227,11 +229,21 @@ class PrivateLinkViewModel(
         }
     }
 
+    private fun newSessionCrypto(callId: String, peerContactId: String): DataChannelSessionCrypto {
+        val localId = activeAccount.value?.contactId.orEmpty()
+        val pairCtx = if (FormatUtils.isValidContactId(localId) && FormatUtils.isValidContactId(peerContactId)) {
+            val code = PairPipelineKey.derivePipelineCode(localId, peerContactId)
+            webrtc.logDiagnosticEvent("Bound DataChannel to shared pipeline $code")
+            PairPipelineKey.derivePipelineContext(localId, peerContactId)
+        } else null
+        return DataChannelSessionCrypto(callId = callId, pairContext = pairCtx)
+    }
+
     private fun handleIncomingDataChannelFrame(rawBytes: ByteArray) {
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
         if (rawBytes.isEmpty()) return
         val session = dcCrypto?.takeIf { it.callId == curr.callId }
-            ?: DataChannelSessionCrypto(curr.callId).also { dcCrypto = it }
+            ?: newSessionCrypto(curr.callId, curr.peerContactId).also { dcCrypto = it }
 
         when (rawBytes[0]) {
             DataChannelSessionCrypto.FRAME_HELLO -> {
@@ -391,8 +403,27 @@ class PrivateLinkViewModel(
                             }
 
                             else -> {
-                                val name = contacts.value.firstOrNull { it.contactId == event.fromUserId }?.displayName
+                                val existingContact = contacts.value.firstOrNull { it.contactId == event.fromUserId }
+                                val name = existingContact?.displayName
                                     ?: FormatUtils.formatContactId(event.fromUserId)
+                                // Auto-sync verified caller Ed25519 public key into local contact so both devices
+                                // show the matching key-bound pipeline code (PK-XXXX-XXXX).
+                                val syncedEdHex = event.callerPublicKeyBase64?.let { b64 ->
+                                    PairPipelineKey.extractRawEd25519HexFromSpkiBase64(b64, event.fromUserId)
+                                }
+                                if (existingContact != null && syncedEdHex != null && existingContact.ed25519PublicHex != syncedEdHex) {
+                                    viewModelScope.launch {
+                                        val rawBytes = syncedEdHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                                        val fp = CryptoEngine.identityFingerprintHex(existingContact.contactId, rawBytes)
+                                        repo.upsertContact(
+                                            existingContact.copy(
+                                                ed25519PublicHex = syncedEdHex,
+                                                fingerprintHex = fp
+                                            )
+                                        )
+                                        webrtc.logDiagnosticEvent("Synced verified Ed25519 key for peer ${existingContact.contactId.takeLast(4)}")
+                                    }
+                                }
                                 val media = if (event.mode.equals("video", ignoreCase = true)) {
                                     CallMediaType.VIDEO
                                 } else CallMediaType.AUDIO
@@ -563,7 +594,7 @@ class PrivateLinkViewModel(
                     callTimeoutJob?.cancel()
                     webrtc.updateCallInviteState("ACCEPTED", active.callId, "Accepted · Creating SDP Offer…")
                     dcCrypto?.wipe()
-                    dcCrypto = DataChannelSessionCrypto(active.callId)
+                    dcCrypto = newSessionCrypto(active.callId, active.peerContactId)
                     _activeCall.value = active.copy(
                         accepted = true,
                         statusNote = "Accepted · Establishing direct STUN P2P…"
@@ -998,7 +1029,7 @@ class PrivateLinkViewModel(
         pendingIncomingOffer = null
         pendingTestPingId = null
         dcCrypto?.wipe()
-        dcCrypto = DataChannelSessionCrypto(callId)
+        dcCrypto = newSessionCrypto(callId, contact.contactId)
         webrtc.updateCallInviteState("INVITING", callId, "Checking peer presence & sending call_invite…")
         _activeCall.value = ActiveCallUiState.OutgoingOrActive(
             callId = callId,
@@ -1044,7 +1075,7 @@ class PrivateLinkViewModel(
         val inc = _activeCall.value as? ActiveCallUiState.Incoming ?: return
         val enableVideo = inc.mediaType == CallMediaType.VIDEO
         dcCrypto?.wipe()
-        dcCrypto = DataChannelSessionCrypto(inc.callId)
+        dcCrypto = newSessionCrypto(inc.callId, inc.fromContactId)
         pendingTestPingId = null
         webrtc.updateCallInviteState("ACCEPTED", inc.callId, "Accepted · Preparing WebRTC peer…")
         _activeCall.value = ActiveCallUiState.OutgoingOrActive(

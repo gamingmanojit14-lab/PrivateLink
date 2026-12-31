@@ -11,7 +11,10 @@ import com.example.core.FormatUtils.toHex
  * - 0x01 || "<callId>:<x25519PubHex>"   -> ephemeral public key hello
  * - 0x02 || EncryptedFrame.toWireBytes() -> AES-256-GCM encrypted payload (with replay window)
  */
-class DataChannelSessionCrypto(val callId: String) {
+class DataChannelSessionCrypto(
+    val callId: String,
+    private val pairContext: ByteArray? = null
+) {
     companion object {
         const val FRAME_HELLO: Byte = 0x01
         const val FRAME_CIPHERTEXT: Byte = 0x02
@@ -20,6 +23,7 @@ class DataChannelSessionCrypto(val callId: String) {
     }
 
     private val lock = Any()
+    private val pairContextCopy: ByteArray? = pairContext?.copyOf()
     private var localKeyPair: KeyPairBytes? = CryptoEngine.generateX25519KeyPair()
     private var sessionCipher: SessionCipher? = null
 
@@ -55,9 +59,14 @@ class DataChannelSessionCrypto(val callId: String) {
             val remotePub = text.substring(sep + 1).hexToBytes()
             require(remotePub.size == 32) { "X25519 public key must be 32 bytes" }
             val shared = CryptoEngine.x25519Agree(kp.privateKey, remotePub)
+            val saltBytes = if (pairContextCopy != null) {
+                callId.toByteArray(Charsets.UTF_8) + pairContextCopy
+            } else {
+                callId.toByteArray(Charsets.UTF_8)
+            }
             val key = CryptoEngine.hkdfSha256(
                 ikm = shared,
-                salt = callId.toByteArray(Charsets.UTF_8),
+                salt = saltBytes,
                 info = "privatelink-dc-e2ee-v1".toByteArray(Charsets.UTF_8),
                 outputLength = 32
             )
@@ -96,6 +105,7 @@ class DataChannelSessionCrypto(val callId: String) {
     }
 
     fun wipe() = synchronized(lock) {
+        pairContextCopy?.fill(0)
         localKeyPair?.privateKey?.fill(0)
         localKeyPair = null
         sessionCipher?.wipe()

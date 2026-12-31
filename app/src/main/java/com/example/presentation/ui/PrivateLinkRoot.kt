@@ -229,6 +229,8 @@ fun PrivateLinkRoot(
                             val peerMessages by viewModel.messagesForPeer(liveContact.contactId)
                                 .collectAsStateWithLifecycle(initialValue = emptyList())
                             ChatDetailScreen(
+                                localContactId = activeAcct.contactId,
+                                dataChannelState = diagnostics.dataChannelState,
                                 contact = liveContact,
                                 messages = peerMessages,
                                 onBack = { subScreen = SubScreen.None },
@@ -253,6 +255,7 @@ fun PrivateLinkRoot(
                         is SubScreen.ContactDetail -> {
                             val liveContact = contacts.firstOrNull { it.contactId == sub.contact.contactId } ?: sub.contact
                             ContactDetailScreen(
+                                localAccount = activeAcct,
                                 contact = liveContact,
                                 onBack = { subScreen = SubScreen.None },
                                 onOpenChat = { subScreen = SubScreen.ChatDetail(liveContact) },
@@ -353,6 +356,7 @@ fun PrivateLinkRoot(
                                                 )
 
                                                 MainTab.CONTACTS -> ContactsScreen(
+                                                    localAccount = activeAcct,
                                                     contacts = contacts,
                                                     onOpenContact = { subScreen = SubScreen.ContactDetail(it) },
                                                     onSaveContact = viewModel::saveContact,

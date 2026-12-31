@@ -66,14 +66,17 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.FormatUtils
+import com.example.domain.AccountProfile
 import com.example.domain.CallMediaType
 import com.example.domain.PeerContact
+import com.example.security.PairPipelineKey
 import com.example.ui.theme.LocalSemanticColors
 import com.example.ui.theme.TabularMonoStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactsScreen(
+    localAccount: AccountProfile,
     contacts: List<PeerContact>,
     onOpenContact: (PeerContact) -> Unit,
     onSaveContact: (String, String, String, String, Boolean) -> String?,
@@ -173,8 +176,11 @@ fun ContactsScreen(
                                     )
                                 }
                             }
+                            val pipelineCode = remember(localAccount.contactId, contact.contactId) {
+                                PairPipelineKey.derivePipelineCode(localAccount.contactId, contact.contactId)
+                            }
                             Text(
-                                text = FormatUtils.formatContactId(contact.contactId),
+                                text = "${FormatUtils.formatContactId(contact.contactId)} · $pipelineCode",
                                 style = TabularMonoStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -197,6 +203,7 @@ fun ContactsScreen(
     if (showAddDialog) {
         ContactEditorDialog(
             initial = null,
+            localAccount = localAccount,
             onSave = { id, name, pub, note ->
                 val err = onSaveContact(id, name, pub, note, false)
                 if (err == null) showAddDialog = false
@@ -210,6 +217,7 @@ fun ContactsScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactDetailScreen(
+    localAccount: AccountProfile,
     contact: PeerContact,
     onBack: () -> Unit,
     onOpenChat: () -> Unit,
@@ -305,6 +313,78 @@ fun ContactDetailScreen(
                 }
             }
 
+            // Shared Pipeline Key Card (identical on both devices)
+            val sharedCode = remember(localAccount.contactId, contact.contactId) {
+                PairPipelineKey.derivePipelineCode(localAccount.contactId, contact.contactId)
+            }
+            val keyBoundCode = remember(
+                localAccount.contactId,
+                localAccount.ed25519PublicHex,
+                contact.contactId,
+                contact.ed25519PublicHex
+            ) {
+                PairPipelineKey.deriveKeyBoundCode(
+                    localAccount.contactId,
+                    localAccount.ed25519PublicHex,
+                    contact.contactId,
+                    contact.ed25519PublicHex
+                )
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Shared Pipeline Key",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = sharedCode,
+                        style = TabularMonoStyle.copy(
+                            fontSize = MaterialTheme.typography.titleMedium.fontSize,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    if (keyBoundCode != null) {
+                        Text(
+                            text = "Key-bound: $keyBoundCode (Ed25519 synced)",
+                            style = TabularMonoStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                            color = semantic.verified
+                        )
+                    } else {
+                        Text(
+                            text = "Peer Ed25519 key syncs automatically on call invite or paste share bundle.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val bundle = PairPipelineKey.formatShareableKeyBundle(
+                                localAccount.contactId,
+                                localAccount.ed25519PublicHex
+                            )
+                            clipboard.setText(AnnotatedString(bundle))
+                            onShowNotice("Your ID + Public Key bundle copied")
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.testTag("copy_share_bundle_button")
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy my ID + Public Key")
+                    }
+                }
+            }
+
             // QR Fingerprint Verification Card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -375,6 +455,7 @@ fun ContactDetailScreen(
     if (showEdit) {
         ContactEditorDialog(
             initial = contact,
+            localAccount = localAccount,
             onSave = { id, name, pub, note ->
                 val err = onSaveEdit(id, name, pub, note, contact.isVerified)
                 if (err == null) showEdit = false
@@ -388,6 +469,7 @@ fun ContactDetailScreen(
 @Composable
 fun ContactEditorDialog(
     initial: PeerContact?,
+    localAccount: AccountProfile,
     onSave: (String, String, String, String) -> String?,
     onDismiss: () -> Unit
 ) {
@@ -396,6 +478,23 @@ fun ContactEditorDialog(
     var pubKey by remember { mutableStateOf(initial?.ed25519PublicHex.orEmpty()) }
     var note by remember { mutableStateOf(initial?.privateNote.orEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val normalizedPeerId = FormatUtils.normalizeContactId(contactId)
+    val previewPipelineCode = remember(localAccount.contactId, normalizedPeerId) {
+        if (FormatUtils.isValidContactId(normalizedPeerId)) {
+            PairPipelineKey.derivePipelineCode(localAccount.contactId, normalizedPeerId)
+        } else null
+    }
+    val previewKeyBound = remember(localAccount.contactId, localAccount.ed25519PublicHex, normalizedPeerId, pubKey) {
+        if (FormatUtils.isValidContactId(normalizedPeerId)) {
+            PairPipelineKey.deriveKeyBoundCode(
+                localAccount.contactId,
+                localAccount.ed25519PublicHex,
+                normalizedPeerId,
+                pubKey
+            )
+        } else null
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -406,13 +505,48 @@ fun ContactEditorDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = contactId,
-                    onValueChange = { if (initial == null) contactId = it },
+                    onValueChange = { raw ->
+                        if (initial == null) {
+                            val (parsedId, parsedPub) = PairPipelineKey.parseContactOrBundle(raw)
+                            if (raw.trim().startsWith("privatelink://peer", ignoreCase = true) && parsedId.isNotEmpty()) {
+                                contactId = parsedId
+                                if (parsedPub.length == 64) pubKey = parsedPub
+                            } else {
+                                contactId = raw
+                            }
+                        }
+                    },
                     enabled = initial == null,
                     label = { Text(stringResource(R.string.contact_id_label)) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    placeholder = { Text("12-digit ID or paste share bundle") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     singleLine = true,
                     modifier = Modifier.testTag("contact_id_input")
                 )
+                if (previewPipelineCode != null) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text(
+                                text = "Shared Pipeline Key: $previewPipelineCode",
+                                style = TabularMonoStyle.copy(
+                                    fontSize = MaterialTheme.typography.labelMedium.fontSize,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = if (previewKeyBound != null) "Key-bound: $previewKeyBound"
+                                else "Both phones show this exact same pipeline code.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },

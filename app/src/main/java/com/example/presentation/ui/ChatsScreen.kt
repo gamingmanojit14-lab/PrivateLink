@@ -55,6 +55,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -83,6 +84,8 @@ import com.example.R
 import com.example.core.FormatUtils
 import com.example.domain.CallMediaType
 import com.example.domain.ChatMessage
+import com.example.security.PairPipelineKey
+import com.example.ui.theme.LocalSemanticColors
 import com.example.domain.ConversationSummary
 import com.example.domain.DeliveryStatus
 import com.example.domain.MessageType
@@ -224,6 +227,8 @@ private fun ConversationRow(summary: ConversationSummary, onClick: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatDetailScreen(
+    localContactId: String,
+    dataChannelState: String,
     contact: PeerContact,
     messages: List<ChatMessage>,
     onBack: () -> Unit,
@@ -357,26 +362,76 @@ fun ChatDetailScreen(
                 )
             }
 
-            // Local encryption honesty note
-            Row(
+            // Shared Pipeline status & quick Connect bar
+            val pipelineCode = remember(localContactId, contact.contactId) {
+                PairPipelineKey.derivePipelineCode(localContactId, contact.contactId)
+            }
+            val dcOpen = dataChannelState == "OPEN"
+            val semantic = LocalSemanticColors.current
+            Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = if (dcOpen) semantic.verifiedContainer
+                else MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(
+                    1.dp,
+                    if (dcOpen) semantic.verified.copy(alpha = 0.4f)
+                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                )
             ) {
-                Icon(
-                    Icons.Outlined.Lock,
-                    contentDescription = null,
-                    modifier = Modifier.size(13.dp),
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.chat_p2p_only_note),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = if (dcOpen) semantic.verified
+                            else MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Column {
+                            Text(
+                                text = "Pipeline: $pipelineCode",
+                                style = TabularMonoStyle.copy(
+                                    fontSize = MaterialTheme.typography.labelSmall.fontSize,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = if (dcOpen) semantic.verified
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (dcOpen) "Direct P2P DataChannel OPEN"
+                                else stringResource(R.string.chat_p2p_only_note),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (!dcOpen) {
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = { onStartCall(CallMediaType.AUDIO) },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("chat_connect_pipeline_button")
+                        ) {
+                            Text("Connect", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
             }
 
             LazyColumn(
