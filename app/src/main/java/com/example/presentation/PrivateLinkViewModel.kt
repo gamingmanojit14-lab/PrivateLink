@@ -25,11 +25,10 @@ import com.example.domain.PeerContact
 import com.example.domain.TransferDirection
 import com.example.domain.TransferStatus
 import com.example.security.CryptoEngine
-import com.example.security.EncryptedFrame
+import com.example.security.DataChannelSessionCrypto
 import com.example.security.KeystoreCapabilities
 import com.example.security.LocalIdentityBundle
 import com.example.security.PairingToken
-import com.example.security.SessionCipher
 import com.example.signaling.CallControlEvent
 import com.example.signaling.HealthCheckResult
 import com.example.signaling.SignalingAuthState
@@ -37,6 +36,8 @@ import com.example.signaling.SignalingConnectionState
 import com.example.signaling.SignalingEvent
 import com.example.signaling.SignalingTelemetry
 import com.example.webrtc.ConnectionDiagnosticsState
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -137,11 +138,15 @@ class PrivateLinkViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val diagnostics: StateFlow<ConnectionDiagnosticsState> = webrtc.diagnostics
+    val localVideoTrack: StateFlow<VideoTrack?> = webrtc.localVideoTrack
+    val remoteVideoTrack: StateFlow<VideoTrack?> = webrtc.remoteVideoTrack
     val signalingState: StateFlow<SignalingConnectionState> = signaling.connectionState
     val authState: StateFlow<SignalingAuthState> = signaling.authState
     val lastHealthCheck: StateFlow<HealthCheckResult?> = signaling.lastHealthCheck
     val telemetry: StateFlow<SignalingTelemetry> = signaling.telemetry
     val signalingServerUrl: String get() = signaling.config.value.serverUrl
+
+    fun getOrCreateEglBaseContext(): EglBase.Context? = webrtc.getOrCreateEglBaseContext()
 
     val keystoreCapabilities: KeystoreCapabilities = container.keystoreVault.capabilities()
 
@@ -160,8 +165,11 @@ class PrivateLinkViewModel(
     private val _transientNotice = MutableStateFlow<String?>(null)
     val transientNotice: StateFlow<String?> = _transientNotice.asStateFlow()
 
-    private var activeSessionCipher: SessionCipher =
-        SessionCipher(CryptoEngine.generateRandomSecret(32), "local-ratchet-v1")
+    private var dcCrypto: DataChannelSessionCrypto? = null
+    private var pendingIncomingOffer: Triple<String, String, String>? = null // callId, fromUserId, sdp
+    private var pendingTestPingId: String? = null
+    @Volatile
+    private var helloSentForCallId: String? = null
     private var callTimerJob: Job? = null
     private var callTimeoutJob: Job? = null
     private var connectedForUserId: String? = null
@@ -175,13 +183,13 @@ class PrivateLinkViewModel(
     }
 
     private fun bindWebRtcCallbacks() {
-        webrtc.onLocalIceCandidate = { ice ->
+        webrtc.onLocalIceCandidate = { callId, ice ->
             val curr = _activeCall.value
-            if (curr is ActiveCallUiState.OutgoingOrActive) {
+            if (curr is ActiveCallUiState.OutgoingOrActive && curr.callId == callId) {
                 viewModelScope.launch {
                     signaling.sendIceCandidate(
                         toUserId = curr.peerContactId,
-                        callId = curr.callId,
+                        callId = callId,
                         sdpMid = ice.sdpMid ?: "0",
                         sdpMLineIndex = ice.sdpMLineIndex,
                         candidate = ice.sdp
@@ -189,27 +197,105 @@ class PrivateLinkViewModel(
                 }
             }
         }
-        webrtc.onDataChannelBytes = { rawBytes ->
+        webrtc.onIceRestartOffer = { callId, offer ->
             val curr = _activeCall.value
-            if (curr is ActiveCallUiState.OutgoingOrActive) {
-                val peerId = curr.peerContactId
-                runCatching {
-                    val frame = EncryptedFrame.fromWireBytes(rawBytes)
-                    val plaintext = activeSessionCipher.decrypt(frame)
-                    val text = String(plaintext, Charsets.UTF_8)
-                    viewModelScope.launch {
-                        repo.saveMessage(
-                            ChatMessage(
-                                id = UUID.randomUUID().toString(),
-                                peerContactId = peerId,
-                                isOutgoing = false,
-                                type = MessageType.TEXT,
-                                body = text,
-                                status = DeliveryStatus.DELIVERED,
-                                timestamp = System.currentTimeMillis(),
-                                encryptedByAesGcm = true
+            if (curr is ActiveCallUiState.OutgoingOrActive && curr.callId == callId) {
+                viewModelScope.launch {
+                    signaling.sendSdpOffer(curr.peerContactId, callId, offer.description)
+                }
+            }
+        }
+        webrtc.onDataChannelOpen = { callId ->
+            val session = dcCrypto?.takeIf { it.callId == callId }
+                ?: DataChannelSessionCrypto(callId).also { dcCrypto = it }
+            if (helloSentForCallId != callId) {
+                val hello = session.buildHelloPacket()
+                if (hello != null && webrtc.sendBinaryFrame(hello)) {
+                    helloSentForCallId = callId
+                    webrtc.updateE2eeStatus("Exchanging X25519 keys…")
+                }
+            }
+            val curr = _activeCall.value
+            if (curr is ActiveCallUiState.OutgoingOrActive && curr.callId == callId) {
+                val note = if (session.isReady) "Direct P2P active · E2EE DataChannel ready"
+                else "DataChannel OPEN · Negotiating X25519…"
+                _activeCall.value = curr.copy(statusNote = note)
+            }
+        }
+        webrtc.onDataChannelBytes = { rawBytes ->
+            handleIncomingDataChannelFrame(rawBytes)
+        }
+    }
+
+    private fun handleIncomingDataChannelFrame(rawBytes: ByteArray) {
+        val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
+        if (rawBytes.isEmpty()) return
+        val session = dcCrypto?.takeIf { it.callId == curr.callId }
+            ?: DataChannelSessionCrypto(curr.callId).also { dcCrypto = it }
+
+        when (rawBytes[0]) {
+            DataChannelSessionCrypto.FRAME_HELLO -> {
+                // Build local hello BEFORE acceptRemoteHello wipes the ephemeral X25519 keypair.
+                val pendingLocalHello = if (helloSentForCallId != curr.callId) {
+                    session.buildHelloPacket()
+                } else null
+                val res = session.acceptRemoteHello(rawBytes)
+                res.onSuccess {
+                    if (pendingLocalHello != null && webrtc.sendBinaryFrame(pendingLocalHello)) {
+                        helloSentForCallId = curr.callId
+                    }
+                    _keyEpoch.value = session.keyEpoch
+                    webrtc.updateE2eeStatus("X25519 + AES-256-GCM Ready")
+                    val latest = _activeCall.value as? ActiveCallUiState.OutgoingOrActive
+                    if (latest != null && latest.callId == curr.callId) {
+                        _activeCall.value = latest.copy(statusNote = "Direct P2P active · E2EE DataChannel ready")
+                    }
+                }.onFailure { err ->
+                    webrtc.updateE2eeStatus("Handshake error: ${err.message}")
+                }
+            }
+
+            DataChannelSessionCrypto.FRAME_CIPHERTEXT -> {
+                session.decryptText(rawBytes).onSuccess { text ->
+                    when {
+                        text.startsWith(DataChannelSessionCrypto.PING_PREFIX) -> {
+                            val pingId = text.removePrefix(DataChannelSessionCrypto.PING_PREFIX)
+                            val pongWire = session.encryptText(DataChannelSessionCrypto.PONG_PREFIX + pingId)
+                            val replied = pongWire != null && webrtc.sendBinaryFrame(pongWire)
+                            webrtc.updateDataChannelTestStatus(
+                                if (replied) "Verified (received ping $pingId & sent ACK)"
+                                else "Received ping $pingId (ACK send failed)"
                             )
-                        )
+                            _transientNotice.value = "Direct P2P ping received from peer!"
+                        }
+
+                        text.startsWith(DataChannelSessionCrypto.PONG_PREFIX) -> {
+                            val pongId = text.removePrefix(DataChannelSessionCrypto.PONG_PREFIX)
+                            val matched = pendingTestPingId == pongId
+                            webrtc.updateDataChannelTestStatus(
+                                if (matched) "Verified! Round-trip ACK received ($pongId)"
+                                else "ACK received ($pongId)"
+                            )
+                            pendingTestPingId = null
+                            _transientNotice.value = "Direct P2P DataChannel verified (A ↔ B)!"
+                        }
+
+                        else -> {
+                            viewModelScope.launch {
+                                repo.saveMessage(
+                                    ChatMessage(
+                                        id = UUID.randomUUID().toString(),
+                                        peerContactId = curr.peerContactId,
+                                        isOutgoing = false,
+                                        type = MessageType.TEXT,
+                                        body = text,
+                                        status = DeliveryStatus.DELIVERED,
+                                        timestamp = System.currentTimeMillis(),
+                                        encryptedByAesGcm = true
+                                    )
+                                )
+                            }
+                        }
                     }
                 }.onFailure {
                     _transientNotice.value = "Rejected undecryptable or replayed DataChannel frame."
@@ -261,34 +347,72 @@ class PrivateLinkViewModel(
 
                     is SignalingEvent.LookupResult -> {
                         _onlinePresence.value = _onlinePresence.value + (event.userId to event.online)
+                        val active = _activeCall.value
+                        val activePeer = when (active) {
+                            is ActiveCallUiState.OutgoingOrActive -> active.peerContactId
+                            is ActiveCallUiState.Incoming -> active.fromContactId
+                            else -> null
+                        }
+                        if (activePeer == null || activePeer == event.userId) {
+                            webrtc.updateRemotePresence("${event.userId.takeLast(4)}: ${if (event.online) "ONLINE" else "OFFLINE"}")
+                        }
                     }
 
                     is SignalingEvent.PresenceUpdate -> {
                         _onlinePresence.value = _onlinePresence.value + (event.userId to event.online)
+                        val active = _activeCall.value
+                        val activePeer = when (active) {
+                            is ActiveCallUiState.OutgoingOrActive -> active.peerContactId
+                            is ActiveCallUiState.Incoming -> active.fromContactId
+                            else -> null
+                        }
+                        if (activePeer == event.userId) {
+                            webrtc.updateRemotePresence("${event.userId.takeLast(4)}: ${if (event.online) "ONLINE" else "OFFLINE"}")
+                        }
                     }
 
                     is SignalingEvent.IncomingCall -> {
-                        if (_activeCall.value !is ActiveCallUiState.Idle) {
-                            signaling.sendCallControl(CallControlEvent.REJECT, event.fromUserId, event.callId)
-                        } else {
-                            val name = contacts.value.firstOrNull { it.contactId == event.fromUserId }?.displayName
-                                ?: FormatUtils.formatContactId(event.fromUserId)
-                            val media = if (event.mode.equals("video", ignoreCase = true)) {
-                                CallMediaType.VIDEO
-                            } else CallMediaType.AUDIO
-                            _activeCall.value = ActiveCallUiState.Incoming(
-                                callId = event.callId,
-                                fromContactId = event.fromUserId,
-                                fromDisplayName = name,
-                                callerPublicKeyBase64 = event.callerPublicKeyBase64,
-                                mediaType = media
-                            )
+                        val current = _activeCall.value
+                        val currentCallId = when (current) {
+                            is ActiveCallUiState.Incoming -> current.callId
+                            is ActiveCallUiState.OutgoingOrActive -> current.callId
+                            ActiveCallUiState.Idle -> null
+                        }
+                        when {
+                            currentCallId == event.callId -> {
+                                // Duplicate invite for the exact same call — ignore safely without rejecting!
+                                webrtc.logDiagnosticEvent("Ignored duplicate incoming_call id=${event.callId}")
+                            }
+
+                            current !is ActiveCallUiState.Idle -> {
+                                // Genuine simultaneous call while busy — reject the new one.
+                                webrtc.logDiagnosticEvent("Busy: rejecting simultaneous call id=${event.callId}")
+                                signaling.sendCallControl(CallControlEvent.REJECT, event.fromUserId, event.callId)
+                            }
+
+                            else -> {
+                                val name = contacts.value.firstOrNull { it.contactId == event.fromUserId }?.displayName
+                                    ?: FormatUtils.formatContactId(event.fromUserId)
+                                val media = if (event.mode.equals("video", ignoreCase = true)) {
+                                    CallMediaType.VIDEO
+                                } else CallMediaType.AUDIO
+                                webrtc.updateCallInviteState("INCOMING", event.callId, "Incoming ${media.name} call")
+                                webrtc.updateRemotePresence("${event.fromUserId.takeLast(4)}: ONLINE")
+                                _activeCall.value = ActiveCallUiState.Incoming(
+                                    callId = event.callId,
+                                    fromContactId = event.fromUserId,
+                                    fromDisplayName = name,
+                                    callerPublicKeyBase64 = event.callerPublicKeyBase64,
+                                    mediaType = media
+                                )
+                            }
                         }
                     }
 
                     is SignalingEvent.CallRinging -> {
                         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@collect
                         if (curr.callId == event.callId) {
+                            webrtc.updateCallInviteState("RINGING", curr.callId, "Ringing peer…")
                             _activeCall.value = curr.copy(statusNote = "Ringing peer…")
                         }
                     }
@@ -296,6 +420,7 @@ class PrivateLinkViewModel(
                     is SignalingEvent.CallUnavailable -> {
                         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@collect
                         if (curr.callId == event.callId || event.callId.isBlank()) {
+                            webrtc.updateCallInviteState("UNAVAILABLE", curr.callId, event.reason ?: "Peer offline")
                             _transientNotice.value = event.reason ?: "Peer is offline or unavailable."
                             cleanupCallState(recordCall = true, direction = CallDirection.OUTGOING)
                         }
@@ -306,43 +431,78 @@ class PrivateLinkViewModel(
                     }
 
                     is SignalingEvent.SdpOffer -> {
-                        val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@collect
-                        if (event.callId.isBlank() || curr.callId == event.callId) {
-                            val pc = webrtc.createPeerConnection(isInitiator = false)
-                            if (pc == null) {
-                                _transientNotice.value = "Direct P2P WebRTC unavailable on this device."
-                                return@collect
+                        when (val curr = _activeCall.value) {
+                            is ActiveCallUiState.Incoming -> {
+                                if (event.callId.isBlank() || curr.callId == event.callId) {
+                                    pendingIncomingOffer = Triple(curr.callId, event.fromUserId.ifBlank { curr.fromContactId }, event.sdp)
+                                    webrtc.updateSdpOfferState("RECEIVED (queued)")
+                                }
                             }
-                            webrtc.setRemoteDescription(
-                                type = SessionDescription.Type.OFFER,
-                                sdp = event.sdp,
-                                onSet = {
-                                    webrtc.createAnswer(
-                                        onCreated = { answer ->
-                                            viewModelScope.launch {
-                                                signaling.sendSdpAnswer(event.fromUserId.ifBlank { curr.peerContactId }, curr.callId, answer.description)
-                                            }
-                                        },
-                                        onError = { msg -> _transientNotice.value = msg }
-                                    )
-                                },
-                                onError = { msg -> _transientNotice.value = msg }
-                            )
+
+                            is ActiveCallUiState.OutgoingOrActive -> {
+                                if (event.callId.isNotBlank() && curr.callId != event.callId) {
+                                    webrtc.logDiagnosticEvent("Ignored stale sdp_offer id=${event.callId}")
+                                    return@collect
+                                }
+                                webrtc.updateSdpOfferState("RECEIVED")
+                                applyOfferAndSendAnswer(
+                                    callId = curr.callId,
+                                    peerContactId = event.fromUserId.ifBlank { curr.peerContactId },
+                                    sdp = event.sdp,
+                                    enableVideo = curr.mediaType == CallMediaType.VIDEO
+                                )
+                            }
+
+                            ActiveCallUiState.Idle -> {
+                                webrtc.logDiagnosticEvent("Ignored unexpected sdp_offer (no active call)")
+                            }
                         }
                     }
 
                     is SignalingEvent.SdpAnswer -> {
                         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@collect
-                        if (event.callId.isBlank() || curr.callId == event.callId) {
-                            webrtc.setRemoteDescription(SessionDescription.Type.ANSWER, event.sdp)
+                        if (event.callId.isNotBlank() && curr.callId != event.callId) {
+                            webrtc.logDiagnosticEvent("Ignored stale sdp_answer id=${event.callId}")
+                            return@collect
                         }
+                        webrtc.updateSdpAnswerState("RECEIVED")
+                        webrtc.setRemoteDescription(
+                            callId = curr.callId,
+                            type = SessionDescription.Type.ANSWER,
+                            sdp = event.sdp,
+                            onSet = {
+                                _activeCall.value = curr.copy(statusNote = "SDP exchanged · Checking STUN ICE candidates…")
+                            },
+                            onError = { msg -> _transientNotice.value = msg }
+                        )
                     }
 
                     is SignalingEvent.IceCandidateRelay -> {
-                        webrtc.addRemoteIceCandidate(event.sdpMid, event.sdpMLineIndex, event.candidate)
+                        val curr = _activeCall.value
+                        val expectedCallId = when (curr) {
+                            is ActiveCallUiState.OutgoingOrActive -> curr.callId
+                            is ActiveCallUiState.Incoming -> curr.callId
+                            ActiveCallUiState.Idle -> null
+                        }
+                        if (expectedCallId == null) {
+                            webrtc.logDiagnosticEvent("Ignored ICE candidate (idle)")
+                            return@collect
+                        }
+                        val targetCallId = event.callId.ifBlank { expectedCallId }
+                        if (targetCallId != expectedCallId) {
+                            webrtc.logDiagnosticEvent("Ignored stale ICE id=$targetCallId")
+                            return@collect
+                        }
+                        webrtc.addOrQueueRemoteIceCandidate(
+                            callId = expectedCallId,
+                            sdpMid = event.sdpMid.ifBlank { "0" },
+                            sdpMLineIndex = event.sdpMLineIndex,
+                            candidate = event.candidate
+                        )
                     }
 
                     is SignalingEvent.ProtocolError -> {
+                        webrtc.logDiagnosticEvent("Signaling error: ${event.reason}")
                         _transientNotice.value = "Signaling: ${event.reason}"
                     }
                 }
@@ -350,19 +510,72 @@ class PrivateLinkViewModel(
         }
     }
 
+    private fun applyOfferAndSendAnswer(
+        callId: String,
+        peerContactId: String,
+        sdp: String,
+        enableVideo: Boolean
+    ) {
+        val pc = webrtc.createPeerConnection(
+            callId = callId,
+            isInitiator = false,
+            enableVideo = enableVideo
+        )
+        if (pc == null) {
+            webrtc.updateSdpOfferState("ERROR")
+            _transientNotice.value = "Direct P2P WebRTC unavailable on this device."
+            return
+        }
+        webrtc.setRemoteDescription(
+            callId = callId,
+            type = SessionDescription.Type.OFFER,
+            sdp = sdp,
+            onSet = {
+                webrtc.createAnswer(
+                    onCreated = { answer ->
+                        viewModelScope.launch {
+                            signaling.sendSdpAnswer(peerContactId, callId, answer.description)
+                            webrtc.updateSdpAnswerState("SENT")
+                        }
+                    },
+                    onError = { msg -> _transientNotice.value = msg }
+                )
+            },
+            onError = { msg -> _transientNotice.value = msg }
+        )
+    }
+
     private fun handleIncomingCallControl(event: SignalingEvent.CallControl) {
+        val curr = _activeCall.value
+        val activeCallId = when (curr) {
+            is ActiveCallUiState.OutgoingOrActive -> curr.callId
+            is ActiveCallUiState.Incoming -> curr.callId
+            ActiveCallUiState.Idle -> null
+        }
+        if (event.callId.isNotBlank() && activeCallId != null && event.callId != activeCallId) {
+            webrtc.logDiagnosticEvent("Ignored stale ${event.control.wireName} id=${event.callId}")
+            return
+        }
         when (event.control) {
             CallControlEvent.ACCEPT -> {
-                val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
-                if (curr.callId == event.callId || event.callId.isBlank()) {
+                val active = curr as? ActiveCallUiState.OutgoingOrActive ?: return
+                if (!active.accepted) {
                     callTimeoutJob?.cancel()
-                    _activeCall.value = curr.copy(
+                    webrtc.updateCallInviteState("ACCEPTED", active.callId, "Accepted · Creating SDP Offer…")
+                    dcCrypto?.wipe()
+                    dcCrypto = DataChannelSessionCrypto(active.callId)
+                    _activeCall.value = active.copy(
                         accepted = true,
                         statusNote = "Accepted · Establishing direct STUN P2P…"
                     )
                     startCallTimer()
                     runCatching { audioManager.acquireCallAudioFocus() }
-                    val pc = webrtc.createPeerConnection(isInitiator = true)
+                    val pc = webrtc.createPeerConnection(
+                        callId = active.callId,
+                        isInitiator = true,
+                        enableVideo = active.mediaType == CallMediaType.VIDEO,
+                        startFrontCamera = active.isFrontCamera
+                    )
                     if (pc == null) {
                         _transientNotice.value = "Direct P2P WebRTC unavailable on this device."
                         cleanupCallState(recordCall = true, direction = CallDirection.OUTGOING)
@@ -371,7 +584,8 @@ class PrivateLinkViewModel(
                     webrtc.createOffer(
                         onCreated = { offer ->
                             viewModelScope.launch {
-                                signaling.sendSdpOffer(curr.peerContactId, curr.callId, offer.description)
+                                signaling.sendSdpOffer(active.peerContactId, active.callId, offer.description)
+                                webrtc.updateSdpOfferState("SENT")
                             }
                         },
                         onError = { msg -> _transientNotice.value = msg }
@@ -380,13 +594,17 @@ class PrivateLinkViewModel(
             }
 
             CallControlEvent.REJECT -> {
+                if (curr is ActiveCallUiState.Idle) return
+                webrtc.updateCallInviteState("REJECTED", activeCallId, "Call declined by peer.")
                 _transientNotice.value = "Call declined by peer."
                 cleanupCallState(recordCall = true, direction = CallDirection.OUTGOING)
             }
 
             CallControlEvent.CANCEL -> {
+                if (curr is ActiveCallUiState.Idle) return
+                webrtc.updateCallInviteState("CANCELLED", activeCallId, "Caller cancelled.")
                 _transientNotice.value = "Caller cancelled."
-                val inc = _activeCall.value as? ActiveCallUiState.Incoming
+                val inc = curr as? ActiveCallUiState.Incoming
                 if (inc != null) {
                     viewModelScope.launch {
                         repo.recordCall(
@@ -404,6 +622,8 @@ class PrivateLinkViewModel(
             }
 
             CallControlEvent.HANGUP -> {
+                if (curr is ActiveCallUiState.Idle) return
+                webrtc.updateCallInviteState("ENDED", activeCallId, "Peer ended the call.")
                 _transientNotice.value = "Peer ended the call."
                 cleanupCallState(recordCall = true, direction = CallDirection.INCOMING)
             }
@@ -574,9 +794,16 @@ class PrivateLinkViewModel(
     }
 
     fun rotateSessionKeys() {
-        activeSessionCipher.rotateKey()
-        _keyEpoch.value = activeSessionCipher.keyEpoch
-        _transientNotice.value = "Session keys rotated (epoch #${activeSessionCipher.keyEpoch})"
+        val crypto = dcCrypto
+        if (crypto != null && crypto.isReady) {
+            crypto.rotateKey()
+            _keyEpoch.value = crypto.keyEpoch
+            webrtc.logDiagnosticEvent("Rotated DataChannel AES-256-GCM key to epoch #${crypto.keyEpoch}")
+            _transientNotice.value = "Session keys rotated (epoch #${crypto.keyEpoch})"
+        } else {
+            _keyEpoch.value += 1L
+            _transientNotice.value = "Session key epoch bumped (#${_keyEpoch.value}). Takes effect on active P2P DataChannel."
+        }
     }
 
     fun messagesForPeer(peerId: String): Flow<List<ChatMessage>> = repo.observeMessagesForPeer(peerId)
@@ -641,14 +868,25 @@ class PrivateLinkViewModel(
             )
             repo.saveMessage(msg)
 
-            // Encrypt payload with SessionCipher for direct WebRTC DataChannel transmission ONLY
-            val encryptedWire = activeSessionCipher.encrypt(
-                clean.toByteArray(Charsets.UTF_8),
-                aad = msgId.toByteArray(Charsets.UTF_8)
-            ).toWireBytes()
-            val sentDirect = webrtc.sendBinaryFrame(encryptedWire)
+            // Encrypt payload with X25519+HKDF-derived SessionCipher strictly for direct WebRTC DataChannel
+            val crypto = dcCrypto
+            val encryptedWire = if (crypto != null && crypto.isReady) {
+                crypto.encryptText(clean, aad = null)
+            } else null
+
+            val sentDirect = if (encryptedWire != null) {
+                webrtc.sendBinaryFrame(encryptedWire)
+            } else false
+
             if (sentDirect) {
                 repo.updateMessageStatus(msgId, DeliveryStatus.SENT)
+                webrtc.logDiagnosticEvent("Sent E2EE chat frame (${encryptedWire?.size ?: 0} B) over DataChannel")
+            } else {
+                val reason = when {
+                    diagnostics.value.dataChannelState != "OPEN" -> "DataChannel not open; queued locally (Pure P2P)."
+                    else -> "Completing X25519 E2EE handshake; queued locally."
+                }
+                _transientNotice.value = reason
             }
         }
     }
@@ -757,6 +995,11 @@ class PrivateLinkViewModel(
         val callId = "call-${UUID.randomUUID().toString().take(12)}"
         val mode = if (mediaType == CallMediaType.AUDIO) "audio" else "video"
         val isAuthed = authState.value == SignalingAuthState.AUTHENTICATED
+        pendingIncomingOffer = null
+        pendingTestPingId = null
+        dcCrypto?.wipe()
+        dcCrypto = DataChannelSessionCrypto(callId)
+        webrtc.updateCallInviteState("INVITING", callId, "Checking peer presence & sending call_invite…")
         _activeCall.value = ActiveCallUiState.OutgoingOrActive(
             callId = callId,
             peerContactId = contact.contactId,
@@ -784,9 +1027,12 @@ class PrivateLinkViewModel(
             val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@launch
             if (curr.callId != callId) return@launch
             if (authState.value == SignalingAuthState.AUTHENTICATED) {
+                signaling.lookupUser(contact.contactId)
                 _activeCall.value = curr.copy(statusNote = "Sending call_invite via Render…")
                 signaling.sendCallInvite(contact.contactId, callId, mode)
+                webrtc.updateCallInviteState("INVITE_SENT", callId, "Waiting for peer ring / accept…")
             } else {
+                webrtc.updateCallInviteState("FAILED", callId, "Signaling not authenticated.")
                 _transientNotice.value = "Signaling server not authenticated yet. Check Status tab."
                 cleanupCallState(recordCall = false, direction = CallDirection.OUTGOING)
             }
@@ -796,6 +1042,11 @@ class PrivateLinkViewModel(
 
     fun acceptIncomingCall() {
         val inc = _activeCall.value as? ActiveCallUiState.Incoming ?: return
+        val enableVideo = inc.mediaType == CallMediaType.VIDEO
+        dcCrypto?.wipe()
+        dcCrypto = DataChannelSessionCrypto(inc.callId)
+        pendingTestPingId = null
+        webrtc.updateCallInviteState("ACCEPTED", inc.callId, "Accepted · Preparing WebRTC peer…")
         _activeCall.value = ActiveCallUiState.OutgoingOrActive(
             callId = inc.callId,
             peerContactId = inc.fromContactId,
@@ -803,18 +1054,46 @@ class PrivateLinkViewModel(
             mediaType = inc.mediaType,
             isInitiator = false,
             accepted = true,
-            isVideoEnabled = inc.mediaType == CallMediaType.VIDEO,
+            isVideoEnabled = enableVideo,
             statusNote = "Accepted · Waiting for peer SDP offer…"
         )
         startCallTimer()
         runCatching { audioManager.acquireCallAudioFocus() }
+
+        // Pre-create PeerConnection so queued/early remote ICE candidates and SDP offer attach immediately.
+        val pc = webrtc.createPeerConnection(
+            callId = inc.callId,
+            isInitiator = false,
+            enableVideo = enableVideo
+        )
+        if (pc == null) {
+            webrtc.updateCallInviteState("FAILED", inc.callId, "WebRTC unavailable on device.")
+            _transientNotice.value = "Direct P2P WebRTC unavailable on this device."
+            cleanupCallState(recordCall = false, direction = CallDirection.INCOMING)
+            return
+        }
+
         viewModelScope.launch {
             signaling.sendCallControl(CallControlEvent.ACCEPT, inc.fromContactId, inc.callId)
+        }
+
+        // If the caller's SDP offer already arrived before Accept was tapped, process it right away.
+        val buffered = pendingIncomingOffer
+        if (buffered != null && buffered.first == inc.callId) {
+            pendingIncomingOffer = null
+            webrtc.logDiagnosticEvent("Consuming buffered sdp_offer for callId=${inc.callId}")
+            applyOfferAndSendAnswer(
+                callId = buffered.first,
+                peerContactId = buffered.second,
+                sdp = buffered.third,
+                enableVideo = enableVideo
+            )
         }
     }
 
     fun rejectIncomingCall() {
         val inc = _activeCall.value as? ActiveCallUiState.Incoming ?: return
+        webrtc.updateCallInviteState("REJECTED", inc.callId, "Call rejected locally.")
         viewModelScope.launch {
             signaling.sendCallControl(CallControlEvent.REJECT, inc.fromContactId, inc.callId)
         }
@@ -827,6 +1106,7 @@ class PrivateLinkViewModel(
             delay(35_000L)
             val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return@launch
             if (curr.callId == callId && !curr.accepted) {
+                webrtc.updateCallInviteState("TIMEOUT", callId, "Call timed out (no answer).")
                 signaling.sendCallControl(CallControlEvent.CANCEL, peerId, callId)
                 _transientNotice.value = "Call timed out (no answer)."
                 cleanupCallState(recordCall = true, direction = CallDirection.OUTGOING)
@@ -851,6 +1131,7 @@ class PrivateLinkViewModel(
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
         val next = !curr.isMuted
         runCatching { audioManager.setMuted(next) }
+        webrtc.setLocalAudioMuted(next)
         _activeCall.value = curr.copy(isMuted = next)
     }
 
@@ -870,12 +1151,19 @@ class PrivateLinkViewModel(
 
     fun toggleCallVideo() {
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
-        _activeCall.value = curr.copy(isVideoEnabled = !curr.isVideoEnabled)
+        val next = !curr.isVideoEnabled
+        webrtc.setLocalVideoEnabled(next)
+        _activeCall.value = curr.copy(isVideoEnabled = next)
     }
 
     fun flipCallCamera() {
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
-        _activeCall.value = curr.copy(isFrontCamera = !curr.isFrontCamera)
+        webrtc.switchCamera { isFrontNow ->
+            val latest = _activeCall.value as? ActiveCallUiState.OutgoingOrActive
+            if (latest != null && latest.callId == curr.callId) {
+                _activeCall.value = latest.copy(isFrontCamera = isFrontNow)
+            }
+        }
     }
 
     fun toggleScreenShare() {
@@ -886,6 +1174,7 @@ class PrivateLinkViewModel(
     fun endActiveCall() {
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive ?: return
         val control = if (curr.isInitiator && !curr.accepted) CallControlEvent.CANCEL else CallControlEvent.HANGUP
+        webrtc.updateCallInviteState("ENDED", curr.callId, "Call ended locally.")
         viewModelScope.launch {
             signaling.sendCallControl(control, curr.peerContactId, curr.callId)
         }
@@ -899,6 +1188,11 @@ class PrivateLinkViewModel(
         callTimeoutJob = null
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive
         _activeCall.value = ActiveCallUiState.Idle
+        pendingIncomingOffer = null
+        pendingTestPingId = null
+        helloSentForCallId = null
+        dcCrypto?.wipe()
+        dcCrypto = null
         runCatching { audioManager.release() }
         webrtc.closePeerConnection()
         if (recordCall && curr != null) {
@@ -918,12 +1212,45 @@ class PrivateLinkViewModel(
 
     fun triggerIceRestart() {
         val curr = _activeCall.value as? ActiveCallUiState.OutgoingOrActive
+        if (curr == null) {
+            _transientNotice.value = "No active call to restart ICE."
+            return
+        }
         webrtc.requestIceRestart { offer ->
-            if (curr != null) {
-                viewModelScope.launch {
-                    signaling.sendSdpOffer(curr.peerContactId, curr.callId, offer.description)
-                }
+            viewModelScope.launch {
+                signaling.sendSdpOffer(curr.peerContactId, curr.callId, offer.description)
+                webrtc.updateSdpOfferState("RESTART_SENT")
             }
+        }
+    }
+
+    /**
+     * Sends an end-to-end encrypted PING directly over the WebRTC DataChannel (never via Render).
+     * Peer auto-replies with encrypted PONG; Status UI updates with verified round-trip status.
+     */
+    fun sendDataChannelTestPing() {
+        if (diagnostics.value.dataChannelState != "OPEN") {
+            webrtc.updateDataChannelTestStatus("FAILED (DataChannel closed)")
+            _transientNotice.value = "DataChannel is not open. Accept a direct P2P call first."
+            return
+        }
+        val crypto = dcCrypto
+        if (crypto == null || !crypto.isReady) {
+            webrtc.updateDataChannelTestStatus("WAITING (X25519 handshake pending)")
+            _transientNotice.value = "E2EE key agreement still in progress on DataChannel."
+            return
+        }
+        val pingId = UUID.randomUUID().toString().take(8)
+        val encrypted = crypto.encryptText("${DataChannelSessionCrypto.PING_PREFIX}$pingId")
+        val sent = encrypted != null && webrtc.sendBinaryFrame(encrypted)
+        if (sent) {
+            pendingTestPingId = pingId
+            webrtc.updateDataChannelTestStatus("PING sent (#$pingId)… awaiting PONG")
+            webrtc.logDiagnosticEvent("Sent E2EE DataChannel PING #$pingId")
+            _transientNotice.value = "Sent P2P DataChannel test PING #$pingId"
+        } else {
+            webrtc.updateDataChannelTestStatus("FAILED (send returned false)")
+            _transientNotice.value = "Failed to send DataChannel test frame."
         }
     }
 
@@ -940,7 +1267,10 @@ class PrivateLinkViewModel(
             connectedForUserId = null
             hasShownInitialAuthNotice = false
             signaling.disconnect()
-            activeSessionCipher.wipe()
+            pendingIncomingOffer = null
+            pendingTestPingId = null
+            dcCrypto?.wipe()
+            dcCrypto = null
             webrtc.closePeerConnection()
             repo.wipeLocalAccount()
         }
@@ -965,7 +1295,8 @@ class PrivateLinkViewModel(
     override fun onCleared() {
         callTimerJob?.cancel()
         callTimeoutJob?.cancel()
-        activeSessionCipher.wipe()
+        dcCrypto?.wipe()
+        dcCrypto = null
         webrtc.release()
         super.onCleared()
     }

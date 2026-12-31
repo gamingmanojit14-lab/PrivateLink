@@ -627,47 +627,55 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendCallInvite(toUserId: String, callId: String, mode: String) {
+        val cleanTo = toUserId.filter { it.isDigit() }
         val normalizedMode = if (mode.equals("video", ignoreCase = true) ||
             mode.equals("screen_share", ignoreCase = true)
         ) "video" else "audio"
-        sendJson(
+        val sent = sendJson(
             JSONObject()
                 .put("type", "call_invite")
-                .put("to", toUserId.filter { it.isDigit() })
+                .put("to", cleanTo)
                 .put("callId", callId)
                 .put("mode", normalizedMode)
         )
+        logEvent(if (sent) "-> call_invite to=${cleanTo.takeLast(4)} mode=$normalizedMode id=$callId" else "FAIL -> call_invite (socket closed)")
     }
 
     override suspend fun sendCallControl(control: CallControlEvent, toUserId: String, callId: String) {
-        sendJson(
+        val cleanTo = toUserId.filter { it.isDigit() }
+        val sent = sendJson(
             JSONObject()
                 .put("type", control.wireName)
-                .put("to", toUserId.filter { it.isDigit() })
+                .put("to", cleanTo)
                 .put("callId", callId)
         )
+        logEvent(if (sent) "-> ${control.wireName} to=${cleanTo.takeLast(4)} id=$callId" else "FAIL -> ${control.wireName} (socket closed)")
     }
 
     override suspend fun sendSdpOffer(toUserId: String, callId: String, sdp: String) {
+        val cleanTo = toUserId.filter { it.isDigit() }
         val description = JSONObject().put("type", "offer").put("sdp", sdp)
-        sendJson(
+        val sent = sendJson(
             JSONObject()
                 .put("type", "sdp_offer")
-                .put("to", toUserId.filter { it.isDigit() })
+                .put("to", cleanTo)
                 .put("callId", callId)
                 .put("description", description)
         )
+        logEvent(if (sent) "-> sdp_offer (${sdp.length}B) to=${cleanTo.takeLast(4)} id=$callId" else "FAIL -> sdp_offer (socket closed)")
     }
 
     override suspend fun sendSdpAnswer(toUserId: String, callId: String, sdp: String) {
+        val cleanTo = toUserId.filter { it.isDigit() }
         val description = JSONObject().put("type", "answer").put("sdp", sdp)
-        sendJson(
+        val sent = sendJson(
             JSONObject()
                 .put("type", "sdp_answer")
-                .put("to", toUserId.filter { it.isDigit() })
+                .put("to", cleanTo)
                 .put("callId", callId)
                 .put("description", description)
         )
+        logEvent(if (sent) "-> sdp_answer (${sdp.length}B) to=${cleanTo.takeLast(4)} id=$callId" else "FAIL -> sdp_answer (socket closed)")
     }
 
     override suspend fun sendIceCandidate(
@@ -677,18 +685,25 @@ class RenderWebSocketSignalingClient(
         sdpMLineIndex: Int,
         candidate: String
     ) {
-        if (candidate.contains(" typ relay ")) return // Pure P2P guard
+        if (candidate.contains(" typ relay ")) {
+            logEvent("BLOCKED relay ICE candidate (pure P2P)")
+            return // Pure P2P guard
+        }
+        val cleanTo = toUserId.filter { it.isDigit() }
         val candObj = JSONObject()
             .put("candidate", candidate)
             .put("sdpMid", sdpMid)
             .put("sdpMLineIndex", sdpMLineIndex)
-        sendJson(
+        val sent = sendJson(
             JSONObject()
                 .put("type", "ice_candidate")
-                .put("to", toUserId.filter { it.isDigit() })
+                .put("to", cleanTo)
                 .put("callId", callId)
                 .put("candidate", candObj)
         )
+        if (!sent) {
+            logEvent("FAIL -> ice_candidate (socket closed) id=$callId")
+        }
     }
 
     private fun sendJson(payload: JSONObject, expectedGen: Long? = null): Boolean {

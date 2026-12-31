@@ -111,6 +111,8 @@ fun PrivateLinkRoot(
     val keyEpoch by viewModel.keyEpoch.collectAsStateWithLifecycle()
     val lastHealthCheck by viewModel.lastHealthCheck.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
+    val localVideoTrack by viewModel.localVideoTrack.collectAsStateWithLifecycle()
+    val remoteVideoTrack by viewModel.remoteVideoTrack.collectAsStateWithLifecycle()
     val notice by viewModel.transientNotice.collectAsStateWithLifecycle()
 
     val isDark = when (prefs.themeMode) {
@@ -207,12 +209,16 @@ fun PrivateLinkRoot(
                     ActiveCallOverlay(
                         call = callState,
                         diagnostics = diagnostics,
+                        localVideoTrack = localVideoTrack,
+                        remoteVideoTrack = remoteVideoTrack,
+                        eglBaseContext = remember(viewModel) { viewModel.getOrCreateEglBaseContext() },
                         onToggleMute = viewModel::toggleCallMute,
                         onToggleSpeaker = viewModel::toggleCallSpeaker,
                         onToggleBluetooth = viewModel::toggleCallBluetooth,
                         onToggleVideo = viewModel::toggleCallVideo,
                         onFlipCamera = viewModel::flipCallCamera,
                         onToggleScreenShare = viewModel::toggleScreenShare,
+                        onSendTestPing = viewModel::sendDataChannelTestPing,
                         onRequestPip = onRequestPip,
                         onEndCall = viewModel::endActiveCall
                     )
@@ -369,6 +375,7 @@ fun PrivateLinkRoot(
                                                     onCheckHealth = viewModel::checkServerHealth,
                                                     onReconnectSignaling = viewModel::forceReconnectSignaling,
                                                     onIceRestart = viewModel::triggerIceRestart,
+                                                    onSendTestPing = viewModel::sendDataChannelTestPing,
                                                     onShowNotice = viewModel::showNotice
                                                 )
 

@@ -91,6 +91,7 @@ fun StatusDiagnosticsScreen(
     onCheckHealth: () -> Unit,
     onReconnectSignaling: () -> Unit,
     onIceRestart: () -> Unit,
+    onSendTestPing: () -> Unit,
     onShowNotice: (String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -284,6 +285,44 @@ fun StatusDiagnosticsScreen(
                             )
                         }
 
+                        // Second status row: Remote Presence, Call Invite, DataChannel
+                        val dcPalette = when (diagnostics.dataChannelState) {
+                            "OPEN" -> semantic.verifiedContainer to semantic.verified
+                            "CONNECTING" -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        val presencePalette = when {
+                            diagnostics.remotePresenceState.startsWith("ONLINE") -> semantic.verifiedContainer to semantic.verified
+                            diagnostics.remotePresenceState.startsWith("OFFLINE") -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StateBadgeTile(
+                                title = "Peer",
+                                value = diagnostics.remotePresenceState.substringBefore(' ').take(8),
+                                containerColor = presencePalette.first,
+                                contentColor = presencePalette.second,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StateBadgeTile(
+                                title = "Invite",
+                                value = diagnostics.callInviteState.take(10),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StateBadgeTile(
+                                title = "DataCh",
+                                value = diagnostics.dataChannelState.take(10),
+                                containerColor = dcPalette.first,
+                                contentColor = dcPalette.second,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
                         DiagnosticBlockRow(
                             label = "Render WebSocket URL",
                             value = signalingUrl.ifBlank { "Unconfigured" },
@@ -351,24 +390,99 @@ fun StatusDiagnosticsScreen(
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        DiagnosticRow(stringResource(R.string.status_peer_state), diagnostics.peerConnectionState)
+                        DiagnosticRow("Active call ID", diagnostics.activeCallId)
+                        DiagnosticRow("Remote presence", diagnostics.remotePresenceState)
+                        DiagnosticRow("Call invite state", diagnostics.callInviteState)
+                        DiagnosticRow("SDP Offer state", diagnostics.sdpOfferState)
+                        DiagnosticRow("SDP Answer state", diagnostics.sdpAnswerState)
                         DiagnosticRow(stringResource(R.string.status_ice_gathering), diagnostics.iceGatheringState)
                         DiagnosticRow(stringResource(R.string.status_ice_connection), diagnostics.iceConnectionState)
+                        DiagnosticRow(stringResource(R.string.status_peer_state), diagnostics.peerConnectionState)
                         DiagnosticRow(stringResource(R.string.status_data_channel), diagnostics.dataChannelState)
+                        DiagnosticRow("E2EE DataChannel", diagnostics.e2eeDataChannelStatus)
+                        DiagnosticRow("Media tracks", diagnostics.mediaTrackState)
+                        DiagnosticRow(
+                            "Local ICE candidates",
+                            "${diagnostics.localCandidatesCount} (last: ${diagnostics.localCandidateType})"
+                        )
+                        DiagnosticRow(
+                            "Remote ICE (app/recv)",
+                            "${diagnostics.remoteCandidatesApplied}/${diagnostics.remoteCandidatesReceived} (queued: ${diagnostics.remoteCandidatesQueued})"
+                        )
+                        DiagnosticRow("Blocked relay cands", diagnostics.relayCandidatesBlocked.toString())
                         DiagnosticRow(stringResource(R.string.status_candidate_pair), diagnostics.selectedCandidatePairType)
+                        DiagnosticRow(
+                            "RTT",
+                            if (diagnostics.rttMs >= 0.0) String.format(Locale.US, "%.1f ms", diagnostics.rttMs) else "N/A"
+                        )
+                        DiagnosticRow("STUN status", diagnostics.stunStatus)
                         DiagnosticRow(stringResource(R.string.status_nat_mode), stringResource(R.string.status_nat_stun_only))
                         DiagnosticRow("Network transport", diagnostics.activeNetworkType)
                         DiagnosticRow("ICE restart count", diagnostics.iceRestartCount.toString())
+                        DiagnosticRow("DataChannel test", diagnostics.dataChannelTestStatus)
                         DiagnosticRow(
                             stringResource(R.string.status_fcm_state),
                             if (NotificationHelper.isFcmConfigured()) "Configured"
                             else stringResource(R.string.status_fcm_unconfigured)
                         )
+                        diagnostics.lastIceError?.takeIf { it.isNotBlank() }?.let { err ->
+                            DiagnosticBlockRow("Last ICE / STUN error", err)
+                        }
+
+                        OutlinedButton(
+                            onClick = onSendTestPing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("status_send_p2p_test_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Send P2P Test (Encrypted DataChannel PING)")
+                        }
+
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                         DiagnosticBlockRow(
                             label = stringResource(R.string.status_failure_reason),
                             value = diagnostics.lastDiagnosticMessage
                         )
+
+                        if (diagnostics.webrtcEvents.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "WebRTC / ICE / DataChannel log (no secrets)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 72.dp, max = 180.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        diagnostics.webrtcEvents.forEach { entry ->
+                                            Text(
+                                                text = entry,
+                                                style = TabularMonoStyle.copy(
+                                                    fontSize = MaterialTheme.typography.labelSmall.fontSize
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         if (telemetry.recentEvents.isNotEmpty()) {
                             Column(
