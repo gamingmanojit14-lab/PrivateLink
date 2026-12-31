@@ -35,6 +35,7 @@ import com.example.signaling.HealthCheckResult
 import com.example.signaling.SignalingAuthState
 import com.example.signaling.SignalingConnectionState
 import com.example.signaling.SignalingEvent
+import com.example.signaling.SignalingTelemetry
 import com.example.webrtc.ConnectionDiagnosticsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -139,6 +140,7 @@ class PrivateLinkViewModel(
     val signalingState: StateFlow<SignalingConnectionState> = signaling.connectionState
     val authState: StateFlow<SignalingAuthState> = signaling.authState
     val lastHealthCheck: StateFlow<HealthCheckResult?> = signaling.lastHealthCheck
+    val telemetry: StateFlow<SignalingTelemetry> = signaling.telemetry
     val signalingServerUrl: String get() = signaling.config.value.serverUrl
 
     val keystoreCapabilities: KeystoreCapabilities = container.keystoreVault.capabilities()
@@ -163,6 +165,7 @@ class PrivateLinkViewModel(
     private var callTimerJob: Job? = null
     private var callTimeoutJob: Job? = null
     private var connectedForUserId: String? = null
+    private var hasShownInitialAuthNotice = false
 
     init {
         bindWebRtcCallbacks()
@@ -249,7 +252,10 @@ class PrivateLinkViewModel(
 
                     is SignalingEvent.AuthOk -> {
                         _onlinePresence.value = _onlinePresence.value + (event.userId to event.online)
-                        _transientNotice.value = "Authenticated with signaling server (Ed25519)"
+                        if (!hasShownInitialAuthNotice) {
+                            hasShownInitialAuthNotice = true
+                            _transientNotice.value = "Authenticated with signaling server (Ed25519)"
+                        }
                         refreshAllContactsPresence()
                     }
 
@@ -402,6 +408,23 @@ class PrivateLinkViewModel(
                 ed25519SpkiBase64 = spkiBase64,
                 challengeSigner = { challengeBytes -> repo.signAuthChallenge(challengeBytes) }
             )
+        }
+    }
+
+    fun forceReconnectSignaling() {
+        viewModelScope.launch {
+            val hasCachedIdentity = connectedForUserId != null
+            if (!hasCachedIdentity) {
+                connectSignaling()
+            } else {
+                signaling.forceReconnect()
+            }
+        }
+    }
+
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        viewModelScope.launch {
+            signaling.setForeground(inForeground)
         }
     }
 
@@ -735,7 +758,10 @@ class PrivateLinkViewModel(
             else "Authenticating with Render signaling server…"
         )
         viewModelScope.launch {
-            if (!isAuthed) connectSignaling()
+            val connState = signaling.connectionState.value
+            if (connState == SignalingConnectionState.DISCONNECTED || connState == SignalingConnectionState.ERROR) {
+                connectSignaling()
+            }
             signaling.sendCallInvite(contact.contactId, callId, mode)
         }
         startOutgoingTimeout(contact.contactId, callId)
@@ -885,6 +911,7 @@ class PrivateLinkViewModel(
     fun lockAndClearLocalData() {
         viewModelScope.launch {
             connectedForUserId = null
+            hasShownInitialAuthNotice = false
             signaling.disconnect()
             activeSessionCipher.wipe()
             webrtc.closePeerConnection()

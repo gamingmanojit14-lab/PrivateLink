@@ -88,6 +88,7 @@ fun PrivateLinkRoot(
     val pairingToken by viewModel.activePairingToken.collectAsStateWithLifecycle()
     val keyEpoch by viewModel.keyEpoch.collectAsStateWithLifecycle()
     val lastHealthCheck by viewModel.lastHealthCheck.collectAsStateWithLifecycle()
+    val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val notice by viewModel.transientNotice.collectAsStateWithLifecycle()
 
     val isDark = when (prefs.themeMode) {
@@ -289,6 +290,7 @@ fun PrivateLinkRoot(
                                                     diagnostics = diagnostics,
                                                     signalingUrl = viewModel.signalingServerUrl,
                                                     lastHealthCheck = lastHealthCheck,
+                                                    telemetry = telemetry,
                                                     keystoreCapabilities = viewModel.keystoreCapabilities,
                                                     keyEpoch = keyEpoch,
                                                     onShowQrPairing = {
@@ -297,7 +299,7 @@ fun PrivateLinkRoot(
                                                     },
                                                     onOpenTransfers = { subScreen = SubScreen.FileTransfers },
                                                     onCheckHealth = viewModel::checkServerHealth,
-                                                    onReconnectSignaling = viewModel::connectSignaling,
+                                                    onReconnectSignaling = viewModel::forceReconnectSignaling,
                                                     onIceRestart = viewModel::triggerIceRestart,
                                                     onShowNotice = viewModel::showNotice
                                                 )

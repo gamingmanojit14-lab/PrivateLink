@@ -20,6 +20,7 @@ enum class SignalingConnectionState {
     UNCONFIGURED,
     DISCONNECTED,
     CONNECTING,
+    RECONNECTING,
     CONNECTED,
     ERROR
 }
@@ -31,6 +32,19 @@ enum class SignalingAuthState {
     AUTHENTICATED,
     FAILED
 }
+
+data class SignalingTelemetry(
+    val lastConnectedAtMillis: Long? = null,
+    val lastDisconnectAtMillis: Long? = null,
+    val lastCloseCode: Int? = null,
+    val lastCloseReason: String? = null,
+    val lastExceptionSummary: String? = null,
+    val reconnectAttempt: Int = 0,
+    val totalReconnectCount: Int = 0,
+    val activeSocketGeneration: Long = 0L,
+    val isAppInForeground: Boolean = true,
+    val recentEvents: List<String> = emptyList()
+)
 
 enum class CallControlEvent(val wireName: String) {
     ACCEPT("call_accept"),
@@ -86,7 +100,8 @@ data class HealthCheckResult(
     val healthy: Boolean,
     val httpCode: Int,
     val latencyMs: Long,
-    val message: String
+    val message: String,
+    val checkedAtMillis: Long = System.currentTimeMillis()
 )
 
 /**
@@ -100,10 +115,13 @@ interface SignalingClient {
     val authState: StateFlow<SignalingAuthState>
     val lastError: StateFlow<String?>
     val lastHealthCheck: StateFlow<HealthCheckResult?>
+    val telemetry: StateFlow<SignalingTelemetry>
     val events: Flow<SignalingEvent>
 
     suspend fun checkHealth(): HealthCheckResult
     suspend fun connect(userId: String, ed25519SpkiBase64: String, challengeSigner: suspend (ByteArray) -> ByteArray?)
+    suspend fun forceReconnect()
+    suspend fun setForeground(inForeground: Boolean)
     suspend fun disconnect()
     suspend fun sendPresence()
     suspend fun lookupUser(userId: String)
@@ -139,6 +157,9 @@ class UnconfiguredSignalingClient : SignalingClient {
     private val _lastHealthCheck = MutableStateFlow<HealthCheckResult?>(null)
     override val lastHealthCheck: StateFlow<HealthCheckResult?> = _lastHealthCheck.asStateFlow()
 
+    private val _telemetry = MutableStateFlow(SignalingTelemetry())
+    override val telemetry: StateFlow<SignalingTelemetry> = _telemetry.asStateFlow()
+
     private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 16)
     override val events: Flow<SignalingEvent> = _events.asSharedFlow()
 
@@ -151,6 +172,8 @@ class UnconfiguredSignalingClient : SignalingClient {
         challengeSigner: suspend (ByteArray) -> ByteArray?
     ) = Unit
 
+    override suspend fun forceReconnect() = Unit
+    override suspend fun setForeground(inForeground: Boolean) = Unit
     override suspend fun disconnect() = Unit
     override suspend fun sendPresence() = Unit
     override suspend fun lookupUser(userId: String) = Unit

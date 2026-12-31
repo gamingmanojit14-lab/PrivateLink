@@ -2,6 +2,9 @@ package com.example.presentation.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -10,12 +13,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.FolderZip
@@ -41,13 +46,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.FormatUtils
@@ -58,9 +67,14 @@ import com.example.notifications.NotificationHelper
 import com.example.security.KeystoreCapabilities
 import com.example.signaling.HealthCheckResult
 import com.example.signaling.SignalingAuthState
+import com.example.signaling.SignalingConnectionState
+import com.example.signaling.SignalingTelemetry
 import com.example.ui.theme.LocalSemanticColors
 import com.example.ui.theme.TabularMonoStyle
 import com.example.webrtc.ConnectionDiagnosticsState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,6 +83,7 @@ fun StatusDiagnosticsScreen(
     diagnostics: ConnectionDiagnosticsState,
     signalingUrl: String,
     lastHealthCheck: HealthCheckResult?,
+    telemetry: SignalingTelemetry,
     keystoreCapabilities: KeystoreCapabilities,
     keyEpoch: Long,
     onShowQrPairing: () -> Unit,
@@ -214,11 +229,71 @@ fun StatusDiagnosticsScreen(
                                 Icon(Icons.Outlined.Refresh, contentDescription = stringResource(R.string.status_ice_restart))
                             }
                         }
-                        DiagnosticRow("Render WebSocket", signalingUrl.ifBlank { "Unconfigured" })
-                        DiagnosticRow(stringResource(R.string.status_signaling_state), diagnostics.signalingState.name)
-                        DiagnosticRow(stringResource(R.string.status_auth_state), diagnostics.authState.name)
+                        val wsPalette = when (diagnostics.signalingState) {
+                            SignalingConnectionState.CONNECTED -> semantic.verifiedContainer to semantic.verified
+                            SignalingConnectionState.CONNECTING,
+                            SignalingConnectionState.RECONNECTING -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                            SignalingConnectionState.ERROR -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        val authPalette = when (diagnostics.authState) {
+                            SignalingAuthState.AUTHENTICATED -> semantic.verifiedContainer to semantic.verified
+                            SignalingAuthState.CHALLENGE_RECEIVED,
+                            SignalingAuthState.SIGNED_AND_SENT -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                            SignalingAuthState.FAILED -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        val p2pPalette = if (diagnostics.directP2pVerified) {
+                            semantic.verifiedContainer to semantic.verified
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+
+                        // Separate top-level status indicators: WebSocket, Auth, and Direct P2P
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StateBadgeTile(
+                                title = "WebSocket",
+                                value = diagnostics.signalingState.name,
+                                containerColor = wsPalette.first,
+                                contentColor = wsPalette.second,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StateBadgeTile(
+                                title = "Auth",
+                                value = when (diagnostics.authState) {
+                                    SignalingAuthState.AUTHENTICATED -> "AUTHED"
+                                    SignalingAuthState.CHALLENGE_RECEIVED -> "CHALLENGE"
+                                    SignalingAuthState.SIGNED_AND_SENT -> "VERIFYING"
+                                    SignalingAuthState.FAILED -> "FAILED"
+                                    SignalingAuthState.UNAUTHENTICATED -> "UNAUTHED"
+                                },
+                                containerColor = authPalette.first,
+                                contentColor = authPalette.second,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StateBadgeTile(
+                                title = "Direct P2P",
+                                value = if (diagnostics.directP2pVerified) "VERIFIED"
+                                else diagnostics.peerConnectionState.uppercase(Locale.US).take(10),
+                                containerColor = p2pPalette.first,
+                                contentColor = p2pPalette.second,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        DiagnosticBlockRow(
+                            label = "Render WebSocket URL",
+                            value = signalingUrl.ifBlank { "Unconfigured" },
+                            singleLineScrollable = true
+                        )
                         lastHealthCheck?.let { hc ->
-                            DiagnosticRow("Health (/health)", hc.message)
+                            DiagnosticBlockRow(
+                                label = "Health (/health) · ${formatClockTime(hc.checkedAtMillis)}",
+                                value = hc.message
+                            )
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -246,6 +321,35 @@ fun StatusDiagnosticsScreen(
                                 )
                             }
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DiagnosticRow("Last connected", formatClockTime(telemetry.lastConnectedAtMillis))
+                        DiagnosticRow("Last disconnect", formatClockTime(telemetry.lastDisconnectAtMillis))
+                        DiagnosticRow(
+                            "Last close code",
+                            when (val code = telemetry.lastCloseCode) {
+                                null -> "None"
+                                -1 -> "N/A (transport failure)"
+                                else -> code.toString()
+                            }
+                        )
+                        DiagnosticRow(
+                            "Reconnects",
+                            "${telemetry.totalReconnectCount} total (attempt #${telemetry.reconnectAttempt})"
+                        )
+                        DiagnosticRow(
+                            "App lifecycle",
+                            if (telemetry.isAppInForeground) "Foreground" else "Background"
+                        )
+                        DiagnosticRow("Socket generation", "#${telemetry.activeSocketGeneration}")
+
+                        telemetry.lastCloseReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                            DiagnosticBlockRow("Last close reason", reason)
+                        }
+                        telemetry.lastExceptionSummary?.takeIf { it.isNotBlank() }?.let { exc ->
+                            DiagnosticBlockRow("Last exception", exc)
+                        }
+
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                         DiagnosticRow(stringResource(R.string.status_peer_state), diagnostics.peerConnectionState)
                         DiagnosticRow(stringResource(R.string.status_ice_gathering), diagnostics.iceGatheringState)
@@ -261,16 +365,49 @@ fun StatusDiagnosticsScreen(
                             else stringResource(R.string.status_fcm_unconfigured)
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        Text(
-                            text = stringResource(R.string.status_failure_reason),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                        DiagnosticBlockRow(
+                            label = stringResource(R.string.status_failure_reason),
+                            value = diagnostics.lastDiagnosticMessage
                         )
-                        Text(
-                            text = diagnostics.lastDiagnosticMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+
+                        if (telemetry.recentEvents.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Recent WebSocket log (no secrets)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 64.dp, max = 160.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        telemetry.recentEvents.forEach { entry ->
+                                            Text(
+                                                text = entry,
+                                                style = TabularMonoStyle.copy(
+                                                    fontSize = MaterialTheme.typography.labelSmall.fontSize
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -300,7 +437,7 @@ fun StatusDiagnosticsScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                         }
-                        DiagnosticRow(stringResource(R.string.status_keystore_state), keystoreCapabilities.storageLabel)
+                        DiagnosticBlockRow(stringResource(R.string.status_keystore_state), keystoreCapabilities.storageLabel)
                         DiagnosticRow("Identity signing", "Ed25519 (RFC 8032)")
                         DiagnosticRow("Key agreement", "X25519 (RFC 7748)")
                         DiagnosticRow("Session KDF", "HKDF-SHA-256 (epoch #$keyEpoch)")
@@ -314,25 +451,110 @@ fun StatusDiagnosticsScreen(
 }
 
 @Composable
+private fun StateBadgeTile(
+    title: String,
+    value: String,
+    containerColor: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .background(color = containerColor, shape = RoundedCornerShape(12.dp))
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor.copy(alpha = 0.85f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            style = TabularMonoStyle.copy(
+                fontSize = MaterialTheme.typography.labelSmall.fontSize,
+                fontWeight = FontWeight.Bold
+            ),
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun DiagnosticRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.Top
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(0.46f)
         )
-        Spacer(Modifier.width(12.dp))
         Text(
             text = value,
             style = TabularMonoStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
-            color = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(0.54f)
         )
     }
+}
+
+@Composable
+private fun DiagnosticBlockRow(
+    label: String,
+    value: String,
+    singleLineScrollable: Boolean = false
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        ) {
+            val textMod = if (singleLineScrollable) {
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            }
+            Text(
+                text = value,
+                style = TabularMonoStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = if (singleLineScrollable) 1 else Int.MAX_VALUE,
+                modifier = textMod
+            )
+        }
+    }
+}
+
+@Composable
+private fun formatClockTime(epochMillis: Long?): String {
+    if (epochMillis == null || epochMillis <= 0L) return "None"
+    val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    return fmt.format(Date(epochMillis))
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

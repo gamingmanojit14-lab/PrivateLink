@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -22,21 +23,25 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 /**
- * Real OkHttp WebSocket client bound strictly to the user's Render Signaling Server protocol.
+ * Single-connection OkHttp WebSocket client bound strictly to the Render Signaling Server protocol.
  *
- * Endpoints:
- * - WebSocket: wss://private-server-bh2t.onrender.com
- * - Health:    https://private-server-bh2t.onrender.com/health
- *
- * Security invariants:
- * - Ed25519 challenge-response authentication ONLY (private keys and secrets are NEVER sent).
- * - Automatically re-authenticates on every reconnect (server directory is in-memory only).
- * - Never relays chat, voice notes, files, or media through WebSocket.
+ * Root-cause fixes implemented:
+ * 1. Generation-guarded WebSocketListener: stale onClosed/onFailure callbacks from superseded
+ *    sockets can NEVER overwrite the live socket's CONNECTED/AUTHENTICATED state or stop its heartbeat.
+ * 2. Synchronized single-socket manager: duplicate connect() calls while CONNECTING/CONNECTED
+ *    reuse the existing managed socket instead of tearing it down mid-handshake.
+ * 3. Distinct RECONNECTING state during temporary exponential-backoff reconnects (with jitter).
+ * 4. Proper close-code echoing in onClosing and full close-code/reason/timestamp telemetry.
+ * 5. Safe secret-free lifecycle ring buffer for diagnostics (never logs private keys or signatures).
  */
 class RenderWebSocketSignalingClient(
     initialConfig: SignalingConfig = SignalingConfig(
@@ -46,10 +51,12 @@ class RenderWebSocketSignalingClient(
 ) : SignalingClient {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val socketLock = Any()
 
+    // RFC 6455 Ping/Pong every 20s keeps Render/proxy idle timeouts open cleanly.
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Required for long-lived WebSocket
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -74,14 +81,19 @@ class RenderWebSocketSignalingClient(
     private val _lastHealthCheck = MutableStateFlow<HealthCheckResult?>(null)
     override val lastHealthCheck: StateFlow<HealthCheckResult?> = _lastHealthCheck.asStateFlow()
 
+    private val _telemetry = MutableStateFlow(SignalingTelemetry())
+    override val telemetry: StateFlow<SignalingTelemetry> = _telemetry.asStateFlow()
+
     private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 64)
     override val events: Flow<SignalingEvent> = _events.asSharedFlow()
 
-    private var webSocket: WebSocket? = null
+    private var activeWebSocket: WebSocket? = null
+    private val activeGeneration = AtomicLong(0L)
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private val manuallyClosed = AtomicBoolean(false)
-    private val reconnectAttempt = AtomicInteger(0)
+    private val isForeground = AtomicBoolean(true)
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private var cachedUserId: String = ""
     private var cachedSpkiBase64: String = ""
@@ -99,19 +111,25 @@ class RenderWebSocketSignalingClient(
             val req = Request.Builder().url(url).get().build()
             healthClient.newCall(req).execute().use { resp ->
                 val latency = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-                val bodyPreview = resp.body?.string()?.take(120).orEmpty()
-                val result = HealthCheckResult(
+                val bodyPreview = resp.body?.string()?.trim()?.take(160).orEmpty()
+                val msg = if (resp.isSuccessful) {
+                    buildString {
+                        append("HTTP ${resp.code} OK (${latency}ms)")
+                        if (bodyPreview.isNotBlank()) append(" · $bodyPreview")
+                    }
+                } else {
+                    "HTTP ${resp.code} (${latency}ms)"
+                }
+                HealthCheckResult(
                     healthy = resp.isSuccessful,
                     httpCode = resp.code,
                     latencyMs = latency,
-                    message = if (resp.isSuccessful) {
-                        "HTTP ${resp.code} OK (${latency}ms)" + if (bodyPreview.isNotBlank()) " · $bodyPreview" else ""
-                    } else {
-                        "HTTP ${resp.code} (${latency}ms)"
-                    }
-                )
-                _lastHealthCheck.value = result
-                result
+                    message = msg,
+                    checkedAtMillis = System.currentTimeMillis()
+                ).also {
+                    _lastHealthCheck.value = it
+                    logEvent("health -> HTTP ${resp.code} (${latency}ms)")
+                }
             }
         }.getOrElse { err ->
             val latency = (System.currentTimeMillis() - started).coerceAtLeast(1L)
@@ -119,8 +137,12 @@ class RenderWebSocketSignalingClient(
                 healthy = false,
                 httpCode = 0,
                 latencyMs = latency,
-                message = "Health check failed: ${err.message ?: "network error"}"
-            ).also { _lastHealthCheck.value = it }
+                message = "Failed (${err.javaClass.simpleName}): ${err.message ?: "network error"}",
+                checkedAtMillis = System.currentTimeMillis()
+            ).also {
+                _lastHealthCheck.value = it
+                logEvent("health -> FAIL ${err.javaClass.simpleName}")
+            }
         }
     }
 
@@ -135,77 +157,294 @@ class RenderWebSocketSignalingClient(
             _lastError.value = "Invalid WebSocket URL scheme."
             return
         }
-        cachedUserId = userId.trim()
-        cachedSpkiBase64 = ed25519SpkiBase64.trim()
-        cachedSigner = challengeSigner
-        manuallyClosed.set(false)
-        reconnectJob?.cancel()
-        openSocket(wsUrl)
+
+        val cleanUserId = userId.trim()
+        val cleanSpki = ed25519SpkiBase64.trim()
+        val shouldOpen: Boolean
+        val shouldSendAuthOnly: Boolean
+
+        synchronized(socketLock) {
+            val sameIdentity = cachedUserId == cleanUserId && cachedSpkiBase64 == cleanSpki
+            cachedUserId = cleanUserId
+            cachedSpkiBase64 = cleanSpki
+            cachedSigner = challengeSigner
+            manuallyClosed.set(false)
+
+            when {
+                sameIdentity && activeWebSocket != null &&
+                    _connectionState.value == SignalingConnectionState.CONNECTED &&
+                    _authState.value == SignalingAuthState.AUTHENTICATED -> {
+                    // Single-connection guarantee: reuse live authenticated socket.
+                    shouldOpen = false
+                    shouldSendAuthOnly = false
+                }
+
+                sameIdentity && activeWebSocket != null &&
+                    _connectionState.value == SignalingConnectionState.CONNECTED &&
+                    (_authState.value == SignalingAuthState.CHALLENGE_RECEIVED ||
+                        _authState.value == SignalingAuthState.SIGNED_AND_SENT) -> {
+                    // Auth handshake already in flight — do not disrupt.
+                    shouldOpen = false
+                    shouldSendAuthOnly = false
+                }
+
+                sameIdentity && activeWebSocket != null &&
+                    _connectionState.value == SignalingConnectionState.CONNECTING -> {
+                    // Socket creation already in flight — prevent duplicate connection.
+                    shouldOpen = false
+                    shouldSendAuthOnly = false
+                }
+
+                sameIdentity && activeWebSocket != null &&
+                    _connectionState.value == SignalingConnectionState.CONNECTED &&
+                    (_authState.value == SignalingAuthState.UNAUTHENTICATED ||
+                        _authState.value == SignalingAuthState.FAILED) -> {
+                    // Live socket exists but needs auth only (avoid unnecessary teardown).
+                    shouldOpen = false
+                    shouldSendAuthOnly = true
+                }
+
+                else -> {
+                    shouldOpen = true
+                    shouldSendAuthOnly = false
+                }
+            }
+        }
+
+        if (shouldSendAuthOnly) {
+            logEvent("re-sending auth_start on existing socket")
+            sendAuthStart(activeGeneration.get())
+            return
+        }
+        if (shouldOpen) {
+            openSocket(wsUrl, isReconnect = false)
+        }
     }
 
-    private fun openSocket(wsUrl: String) {
-        closeSocketOnly()
-        _connectionState.value = SignalingConnectionState.CONNECTING
-        _authState.value = SignalingAuthState.UNAUTHENTICATED
-        _lastError.value = null
+    override suspend fun forceReconnect() {
+        val wsUrl = _config.value.serverUrl.trim()
+        if (cachedUserId.isBlank() || cachedSpkiBase64.isBlank()) return
+        manuallyClosed.set(false)
+        logEvent("manual reconnect requested")
+        openSocket(wsUrl, isReconnect = true)
+    }
+
+    override suspend fun setForeground(inForeground: Boolean) {
+        val changed = isForeground.getAndSet(inForeground) != inForeground
+        updateTelemetry { it.copy(isAppInForeground = inForeground) }
+        if (!changed) return
+
+        if (inForeground) {
+            logEvent("app -> foreground")
+            // Immediately retry if socket dropped while backgrounded; leave healthy socket untouched.
+            val state = _connectionState.value
+            if (!manuallyClosed.get() && cachedUserId.isNotBlank() &&
+                (state == SignalingConnectionState.DISCONNECTED ||
+                    state == SignalingConnectionState.ERROR ||
+                    state == SignalingConnectionState.RECONNECTING)
+            ) {
+                synchronized(socketLock) {
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                }
+                openSocket(_config.value.serverUrl.trim(), isReconnect = true)
+            } else if (state == SignalingConnectionState.CONNECTED &&
+                _authState.value == SignalingAuthState.AUTHENTICATED
+            ) {
+                startHeartbeatLoop(activeGeneration.get())
+                sendPresence()
+            }
+        } else {
+            logEvent("app -> background (keeping socket managed)")
+            // Keep socket connected so calls remain reachable, just slow presence pings to save battery.
+            if (_connectionState.value == SignalingConnectionState.CONNECTED &&
+                _authState.value == SignalingAuthState.AUTHENTICATED
+            ) {
+                startHeartbeatLoop(activeGeneration.get())
+            }
+        }
+    }
+
+    private fun openSocket(wsUrl: String, isReconnect: Boolean) {
+        val myGen: Long
+        val previousSocket: WebSocket?
+        synchronized(socketLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            stopHeartbeatLocked()
+
+            myGen = activeGeneration.incrementAndGet()
+            previousSocket = activeWebSocket
+            activeWebSocket = null
+
+            _connectionState.value = if (isReconnect) {
+                SignalingConnectionState.RECONNECTING
+            } else {
+                SignalingConnectionState.CONNECTING
+            }
+            _authState.value = SignalingAuthState.UNAUTHENTICATED
+            if (!isReconnect) _lastError.value = null
+            updateTelemetry {
+                it.copy(
+                    activeSocketGeneration = myGen,
+                    totalReconnectCount = if (isReconnect) it.totalReconnectCount + 1 else it.totalReconnectCount
+                )
+            }
+        }
+
+        // Close superseded socket outside lock so its callbacks cannot deadlock.
+        // Its stale generation id guarantees onClosed/onFailure will be ignored.
+        previousSocket?.let { old ->
+            runCatching { old.close(1000, "superseded") }
+        }
+
+        logEvent("ws#${myGen} opening (${if (isReconnect) "reconnect" else "initial"})")
 
         val request = Request.Builder().url(wsUrl).build()
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        val newSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                reconnectAttempt.set(0)
-                _connectionState.value = SignalingConnectionState.CONNECTED
-                _lastError.value = null
-                sendAuthStart()
-                startHeartbeatLoop()
+                synchronized(socketLock) {
+                    if (myGen != activeGeneration.get() || (activeWebSocket != null && activeWebSocket !== webSocket)) {
+                        // Stale socket opened after being superseded — close quietly.
+                        runCatching { webSocket.close(1000, "stale_open") }
+                        return
+                    }
+                    activeWebSocket = webSocket
+                    _connectionState.value = SignalingConnectionState.CONNECTED
+                    _lastError.value = null
+                    updateTelemetry {
+                        it.copy(
+                            lastConnectedAtMillis = System.currentTimeMillis(),
+                            reconnectAttempt = 0,
+                            lastExceptionSummary = null
+                        )
+                    }
+                }
+                logEvent("ws#${myGen} open (HTTP ${response.code})")
+                sendAuthStart(myGen)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleIncomingJson(text)
+                if (!isCurrentSocket(myGen, webSocket)) return
+                handleIncomingJson(myGen, text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
+                if (!isCurrentSocket(myGen, webSocket)) {
+                    runCatching { webSocket.close(code, reason) }
+                    return
+                }
+                logEvent("ws#${myGen} closing ($code${if (reason.isNotBlank()) ": $reason" else ""})")
+                updateTelemetry {
+                    it.copy(
+                        lastCloseCode = code,
+                        lastCloseReason = reason.ifBlank { "Server closed without reason" }
+                    )
+                }
+                runCatching { webSocket.close(code, reason) }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                stopHeartbeat()
-                _authState.value = SignalingAuthState.UNAUTHENTICATED
-                _connectionState.value = SignalingConnectionState.DISCONNECTED
-                if (!manuallyClosed.get()) {
-                    _lastError.value = "Disconnected ($code${if (reason.isNotBlank()) ": $reason" else ""}). Reconnecting…"
+                val shouldReconnect: Boolean
+                synchronized(socketLock) {
+                    if (myGen != activeGeneration.get() || (activeWebSocket != null && activeWebSocket !== webSocket)) {
+                        // CRITICAL FIX: Ignore stale socket callbacks so they cannot flip live state!
+                        return
+                    }
+                    stopHeartbeatLocked()
+                    activeWebSocket = null
+                    _authState.value = SignalingAuthState.UNAUTHENTICATED
+                    val now = System.currentTimeMillis()
+                    val cleanReason = reason.ifBlank { "No reason provided" }
+                    updateTelemetry {
+                        it.copy(
+                            lastDisconnectAtMillis = now,
+                            lastCloseCode = code,
+                            lastCloseReason = cleanReason
+                        )
+                    }
+                    shouldReconnect = !manuallyClosed.get()
+                    _connectionState.value = if (shouldReconnect) {
+                        SignalingConnectionState.RECONNECTING
+                    } else {
+                        SignalingConnectionState.DISCONNECTED
+                    }
+                    if (shouldReconnect) {
+                        _lastError.value = "Closed ($code: $cleanReason). Reconnecting…"
+                    }
+                }
+                logEvent("ws#${myGen} closed ($code)")
+                if (shouldReconnect) {
                     scheduleReconnect()
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                stopHeartbeat()
-                _authState.value = SignalingAuthState.UNAUTHENTICATED
-                _connectionState.value = SignalingConnectionState.ERROR
-                _lastError.value = "WebSocket error: ${t.message ?: "connection failed"}"
-                if (!manuallyClosed.get()) {
+                val shouldReconnect: Boolean
+                val errSummary = "${t.javaClass.simpleName}: ${t.message ?: "connection failure"}" +
+                    if (response != null) " (HTTP ${response.code})" else ""
+                synchronized(socketLock) {
+                    if (myGen != activeGeneration.get() || (activeWebSocket != null && activeWebSocket !== webSocket)) {
+                        // CRITICAL FIX: Ignore stale socket failure callbacks!
+                        return
+                    }
+                    stopHeartbeatLocked()
+                    activeWebSocket = null
+                    _authState.value = SignalingAuthState.UNAUTHENTICATED
+                    val now = System.currentTimeMillis()
+                    updateTelemetry {
+                        it.copy(
+                            lastDisconnectAtMillis = now,
+                            lastCloseCode = response?.code ?: -1,
+                            lastCloseReason = errSummary,
+                            lastExceptionSummary = errSummary
+                        )
+                    }
+                    shouldReconnect = !manuallyClosed.get()
+                    _connectionState.value = if (shouldReconnect) {
+                        SignalingConnectionState.RECONNECTING
+                    } else {
+                        SignalingConnectionState.ERROR
+                    }
+                    _lastError.value = errSummary
+                }
+                logEvent("ws#${myGen} failure (${t.javaClass.simpleName})")
+                if (shouldReconnect) {
                     scheduleReconnect()
                 }
             }
         })
+
+        synchronized(socketLock) {
+            if (myGen == activeGeneration.get()) {
+                activeWebSocket = newSocket
+            } else {
+                runCatching { newSocket.close(1000, "cancelled_before_bind") }
+            }
+        }
     }
 
-    private fun sendAuthStart() {
+    private fun isCurrentSocket(gen: Long, ws: WebSocket): Boolean = synchronized(socketLock) {
+        gen == activeGeneration.get() && (activeWebSocket === ws || activeWebSocket == null)
+    }
+
+    private fun sendAuthStart(gen: Long) {
         if (cachedUserId.isBlank() || cachedSpkiBase64.isBlank()) return
         val json = JSONObject()
             .put("type", "auth_start")
             .put("userId", cachedUserId)
             .put("publicKey", cachedSpkiBase64)
-        sendJson(json)
+        val sent = sendJson(json, expectedGen = gen)
+        if (sent) logEvent("ws#${gen} -> auth_start")
     }
 
-    private fun handleIncomingJson(raw: String) {
+    private fun handleIncomingJson(gen: Long, raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrElse {
             _lastError.value = "Malformed JSON from signaling server."
             scope.launch { _events.emit(SignalingEvent.ProtocolError("Malformed JSON")) }
             return
         }
-        val type = obj.optString("type", "")
-        when (type) {
+        when (val type = obj.optString("type", "")) {
             "auth_challenge" -> {
                 val challengeB64 = obj.optString("challenge", "")
                 if (challengeB64.isBlank()) {
@@ -214,6 +453,7 @@ class RenderWebSocketSignalingClient(
                     return
                 }
                 _authState.value = SignalingAuthState.CHALLENGE_RECEIVED
+                logEvent("ws#${gen} <- auth_challenge")
                 scope.launch {
                     _events.emit(SignalingEvent.AuthChallenge(challengeB64))
                     val signer = cachedSigner
@@ -226,24 +466,32 @@ class RenderWebSocketSignalingClient(
                         val challengeBytes = CryptoEngine.decodeBase64(challengeB64)
                         val sigBytes = signer(challengeBytes)
                             ?: error("Ed25519 signing failed on device.")
+                        // Guard against sending auth proof on a superseded socket.
+                        if (gen != activeGeneration.get()) return@launch
                         val sigB64 = CryptoEngine.encodeBase64(sigBytes)
                         val proof = JSONObject()
                             .put("type", "auth_proof")
                             .put("signature", sigB64)
-                        sendJson(proof)
+                        sendJson(proof, expectedGen = gen)
                         _authState.value = SignalingAuthState.SIGNED_AND_SENT
+                        logEvent("ws#${gen} -> auth_proof")
                     }.onFailure { err ->
-                        _authState.value = SignalingAuthState.FAILED
-                        _lastError.value = "Auth proof failed: ${err.message}"
+                        if (gen == activeGeneration.get()) {
+                            _authState.value = SignalingAuthState.FAILED
+                            _lastError.value = "Auth proof failed: ${err.message}"
+                        }
                     }
                 }
             }
 
             "auth_ok" -> {
+                if (gen != activeGeneration.get()) return
                 val uid = obj.optString("userId", cachedUserId)
                 val online = obj.optBoolean("online", true)
                 _authState.value = SignalingAuthState.AUTHENTICATED
                 _lastError.value = null
+                logEvent("ws#${gen} <- auth_ok (online=$online)")
+                startHeartbeatLoop(gen)
                 scope.launch { _events.emit(SignalingEvent.AuthOk(uid, online)) }
             }
 
@@ -267,6 +515,7 @@ class RenderWebSocketSignalingClient(
                 val mode = obj.optString("mode", "audio")
                 val callerKey = obj.optString("callerPublicKey", "")
                 if (callId.isNotBlank() && from.isNotBlank()) {
+                    logEvent("ws#${gen} <- incoming_call ($mode)")
                     scope.launch {
                         _events.emit(SignalingEvent.IncomingCall(callId, from, mode, callerKey))
                     }
@@ -289,15 +538,16 @@ class RenderWebSocketSignalingClient(
                 val control = CallControlEvent.fromWireName(type) ?: return
                 val from = obj.optString("from", obj.optString("userId", ""))
                 val callId = obj.optString("callId", "")
+                logEvent("ws#${gen} <- $type")
                 scope.launch { _events.emit(SignalingEvent.CallControl(control, from, callId)) }
             }
 
             "sdp_offer" -> {
                 val from = obj.optString("from", obj.optString("userId", ""))
                 val callId = obj.optString("callId", "")
-                val desc = obj.optJSONObject("description")
-                val sdp = desc?.optString("sdp", "").orEmpty()
+                val sdp = obj.optJSONObject("description")?.optString("sdp", "").orEmpty()
                 if (sdp.isNotBlank()) {
+                    logEvent("ws#${gen} <- sdp_offer")
                     scope.launch { _events.emit(SignalingEvent.SdpOffer(from, callId, sdp)) }
                 }
             }
@@ -305,9 +555,9 @@ class RenderWebSocketSignalingClient(
             "sdp_answer" -> {
                 val from = obj.optString("from", obj.optString("userId", ""))
                 val callId = obj.optString("callId", "")
-                val desc = obj.optJSONObject("description")
-                val sdp = desc?.optString("sdp", "").orEmpty()
+                val sdp = obj.optJSONObject("description")?.optString("sdp", "").orEmpty()
                 if (sdp.isNotBlank()) {
+                    logEvent("ws#${gen} <- sdp_answer")
                     scope.launch { _events.emit(SignalingEvent.SdpAnswer(from, callId, sdp)) }
                 }
             }
@@ -331,25 +581,39 @@ class RenderWebSocketSignalingClient(
             "error" -> {
                 val message = obj.optString("message", obj.optString("error", "Signaling error"))
                 _lastError.value = message
+                logEvent("ws#${gen} <- error: ${message.take(60)}")
                 if (_authState.value != SignalingAuthState.AUTHENTICATED) {
                     _authState.value = SignalingAuthState.FAILED
                 }
                 scope.launch { _events.emit(SignalingEvent.ProtocolError(message)) }
             }
 
-            else -> {
-                // Ignore unknown forward-compatible server messages without crashing
-            }
+            else -> Unit
         }
     }
 
     override suspend fun disconnect() {
-        manuallyClosed.set(true)
-        reconnectJob?.cancel()
-        stopHeartbeat()
-        closeSocketOnly()
-        _authState.value = SignalingAuthState.UNAUTHENTICATED
-        _connectionState.value = SignalingConnectionState.DISCONNECTED
+        val oldSocket: WebSocket?
+        synchronized(socketLock) {
+            manuallyClosed.set(true)
+            activeGeneration.incrementAndGet()
+            reconnectJob?.cancel()
+            reconnectJob = null
+            stopHeartbeatLocked()
+            oldSocket = activeWebSocket
+            activeWebSocket = null
+            _authState.value = SignalingAuthState.UNAUTHENTICATED
+            _connectionState.value = SignalingConnectionState.DISCONNECTED
+            updateTelemetry {
+                it.copy(
+                    lastDisconnectAtMillis = System.currentTimeMillis(),
+                    lastCloseCode = 1000,
+                    lastCloseReason = "Client signed out / disconnected"
+                )
+            }
+        }
+        oldSocket?.let { runCatching { it.close(1000, "client_disconnect") } }
+        logEvent("client disconnected cleanly")
     }
 
     override suspend fun sendPresence() {
@@ -359,11 +623,7 @@ class RenderWebSocketSignalingClient(
     override suspend fun lookupUser(userId: String) {
         val clean = userId.filter { it.isDigit() }
         if (clean.length != 12) return
-        sendJson(
-            JSONObject()
-                .put("type", "lookup")
-                .put("userId", clean)
-        )
+        sendJson(JSONObject().put("type", "lookup").put("userId", clean))
     }
 
     override suspend fun sendCallInvite(toUserId: String, callId: String, mode: String) {
@@ -389,9 +649,7 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendSdpOffer(toUserId: String, callId: String, sdp: String) {
-        val description = JSONObject()
-            .put("type", "offer")
-            .put("sdp", sdp)
+        val description = JSONObject().put("type", "offer").put("sdp", sdp)
         sendJson(
             JSONObject()
                 .put("type", "sdp_offer")
@@ -402,9 +660,7 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendSdpAnswer(toUserId: String, callId: String, sdp: String) {
-        val description = JSONObject()
-            .put("type", "answer")
-            .put("sdp", sdp)
+        val description = JSONObject().put("type", "answer").put("sdp", sdp)
         sendJson(
             JSONObject()
                 .put("type", "sdp_answer")
@@ -421,8 +677,7 @@ class RenderWebSocketSignalingClient(
         sdpMLineIndex: Int,
         candidate: String
     ) {
-        // Strict Pure P2P guard: never relay TURN candidates
-        if (candidate.contains(" typ relay ")) return
+        if (candidate.contains(" typ relay ")) return // Pure P2P guard
         val candObj = JSONObject()
             .put("candidate", candidate)
             .put("sdpMid", sdpMid)
@@ -436,42 +691,70 @@ class RenderWebSocketSignalingClient(
         )
     }
 
-    private fun sendJson(payload: JSONObject): Boolean {
-        val ws = webSocket ?: return false
+    private fun sendJson(payload: JSONObject, expectedGen: Long? = null): Boolean {
+        val ws = synchronized(socketLock) {
+            if (expectedGen != null && expectedGen != activeGeneration.get()) return false
+            activeWebSocket
+        } ?: return false
         return ws.send(payload.toString())
     }
 
-    private fun startHeartbeatLoop() {
-        stopHeartbeat()
-        heartbeatJob = scope.launch {
-            while (isActive) {
-                delay(25_000L)
-                if (_authState.value == SignalingAuthState.AUTHENTICATED) {
-                    sendPresence()
+    private fun startHeartbeatLoop(gen: Long) {
+        synchronized(socketLock) {
+            stopHeartbeatLocked()
+            val intervalMs = if (isForeground.get()) 25_000L else 55_000L
+            heartbeatJob = scope.launch {
+                while (isActive) {
+                    delay(intervalMs)
+                    val stillValid = synchronized(socketLock) {
+                        gen == activeGeneration.get() &&
+                            activeWebSocket != null &&
+                            _authState.value == SignalingAuthState.AUTHENTICATED
+                    }
+                    if (!stillValid) break
+                    sendJson(JSONObject().put("type", "presence"), expectedGen = gen)
                 }
             }
         }
     }
 
-    private fun stopHeartbeat() {
+    private fun stopHeartbeatLocked() {
         heartbeatJob?.cancel()
         heartbeatJob = null
     }
 
     private fun scheduleReconnect() {
-        reconnectJob?.cancel()
-        val attempt = reconnectAttempt.incrementAndGet()
-        val backoffMs = (2_000L * (1L shl attempt.coerceAtMost(4))).coerceAtMost(30_000L)
-        reconnectJob = scope.launch {
-            delay(backoffMs)
-            if (!manuallyClosed.get() && cachedUserId.isNotBlank()) {
-                openSocket(_config.value.serverUrl.trim())
+        synchronized(socketLock) {
+            if (manuallyClosed.get() || cachedUserId.isBlank()) return
+            // Prevent duplicate reconnect jobs if one is already scheduled.
+            if (reconnectJob?.isActive == true) return
+            val nextAttempt = _telemetry.value.reconnectAttempt + 1
+            val baseMs = (2_000L * (1L shl nextAttempt.coerceAtMost(4))).coerceAtMost(30_000L)
+            val jitterMs = Random.nextLong(250L, 950L)
+            val delayMs = baseMs + jitterMs
+
+            updateTelemetry { it.copy(reconnectAttempt = nextAttempt) }
+            logEvent("reconnect #$nextAttempt scheduled in ${delayMs / 1000.0}s")
+
+            reconnectJob = scope.launch {
+                delay(delayMs)
+                synchronized(socketLock) { reconnectJob = null }
+                if (!manuallyClosed.get() && cachedUserId.isNotBlank()) {
+                    openSocket(_config.value.serverUrl.trim(), isReconnect = true)
+                }
             }
         }
     }
 
-    private fun closeSocketOnly() {
-        runCatching { webSocket?.close(1000, "client_reconnect") }
-        webSocket = null
+    private fun updateTelemetry(transform: (SignalingTelemetry) -> SignalingTelemetry) {
+        _telemetry.update(transform)
+    }
+
+    private fun logEvent(entry: String) {
+        val stamp = synchronized(timeFmt) { timeFmt.format(Date()) }
+        val line = "[$stamp] $entry"
+        updateTelemetry {
+            it.copy(recentEvents = (listOf(line) + it.recentEvents).take(12))
+        }
     }
 }

@@ -12,12 +12,14 @@ import com.example.presentation.PrivateLinkViewModel
 import com.example.presentation.ui.PrivateLinkRoot
 
 class MainActivity : ComponentActivity() {
+    private lateinit var viewModel: PrivateLinkViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         val app = application as PrivateLinkApp
-        val viewModel = ViewModelProvider(
+        viewModel = ViewModelProvider(
             this,
             PrivateLinkViewModel.Factory(app.container)
         )[PrivateLinkViewModel::class.java]
@@ -28,6 +30,20 @@ class MainActivity : ComponentActivity() {
                 onRequestPip = { enterCallPipMode() }
             )
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::viewModel.isInitialized) {
+            viewModel.onAppForegroundChanged(true)
+        }
+    }
+
+    override fun onStop() {
+        if (::viewModel.isInitialized && !isChangingConfigurations) {
+            viewModel.onAppForegroundChanged(false)
+        }
+        super.onStop()
     }
 
     private fun enterCallPipMode() {
