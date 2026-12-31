@@ -43,6 +43,12 @@ export function parseEd25519PublicKey(spkiBase64) {
   return keyObj;
 }
 
+/** Returns canonical single-line Base64 DER SPKI string after verifying Ed25519 key type. */
+export function normalizeSpkiBase64(spkiBase64) {
+  const keyObj = parseEd25519PublicKey(spkiBase64);
+  return keyObj.export({ format: "der", type: "spki" }).toString("base64");
+}
+
 /**
  * Verifies an Ed25519 detached signature over the raw challenge nonce bytes.
  * Never treats a bearer token or Contact ID alone as proof of identity.
@@ -81,12 +87,12 @@ export function sanitizeId(id, maxLen = 64) {
   return id.trim().replace(/[^a-zA-Z0-9._:-]/g, "").slice(0, maxLen);
 }
 
-/** Safe JSON envelope helper. Never embeds private keys or secrets. */
+/** Safe JSON envelope helper. Server-owned type and serverTime cannot be overwritten by payload. */
 export function makeEvent(type, payload = {}) {
   return JSON.stringify({
+    ...payload,
     type,
     serverTime: Date.now(),
-    ...payload,
   });
 }
 

@@ -8,6 +8,8 @@ import {
   generateUniqueContactIdCandidate,
   isPublicKeyMismatch,
   isValidContactId,
+  makeEvent,
+  normalizeSpkiBase64,
   parseEd25519PublicKey,
   verifyEd25519ChallengeSignature,
 } from "./protocol.js";
@@ -63,3 +65,26 @@ test("isPublicKeyMismatch detects changed trusted public keys", () => {
   assert.equal(isPublicKeyMismatch(alice.spkiB64, mallory.spkiB64), true);
   assert.equal(isPublicKeyMismatch("", alice.spkiB64), false);
 });
+
+test("makeEvent prevents caller payload from overwriting type or serverTime", () => {
+  const before = Date.now();
+  const raw = makeEvent("ice_candidate", {
+    type: "auth_ok",
+    serverTime: 0,
+    callId: "call-123",
+  });
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.type, "ice_candidate");
+  assert.ok(parsed.serverTime >= before);
+  assert.equal(parsed.callId, "call-123");
+});
+
+test("normalizeSpkiBase64 canonicalizes valid Ed25519 SPKI and rejects invalid keys", () => {
+  const alice = makeEd25519Pair();
+  assert.equal(normalizeSpkiBase64(`  ${alice.spkiB64}\n`), alice.spkiB64);
+  const rsaPair = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const rsaSpki = rsaPair.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  assert.throws(() => normalizeSpkiBase64(rsaSpki));
+  assert.throws(() => normalizeSpkiBase64("not-a-valid-key"));
+});
+

@@ -276,10 +276,14 @@ fun ChatDetailScreen(
     }
 
     val startRecording = {
+        var createdFile: File? = null
+        var createdRecorder: MediaRecorder? = null
         runCatching {
             val file = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+            createdFile = file
             val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
             else @Suppress("DEPRECATION") MediaRecorder()
+            createdRecorder = r
             r.setAudioSource(MediaRecorder.AudioSource.MIC)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -291,6 +295,11 @@ fun ChatDetailScreen(
             recordingStartMs = System.currentTimeMillis()
             isRecording = true
         }.onFailure {
+            runCatching { createdRecorder?.release() }
+            runCatching { createdFile?.delete() }
+            recorder = null
+            activeVoiceFile = null
+            isRecording = false
             onShowNotice("Microphone recording unavailable on this device.")
         }
     }

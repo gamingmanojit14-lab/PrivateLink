@@ -237,14 +237,10 @@ class SessionCipher(
     initialKey: ByteArray,
     private val sessionId: String
 ) {
+    private val cipherLock = Any()
     private var activeKey: ByteArray = initialKey.copyOf()
     private val sendCounter = AtomicLong(0L)
-    private val noncePrefix = CryptoEngine.hkdfSha256(
-        ikm = initialKey,
-        salt = sessionId.toByteArray(Charsets.UTF_8),
-        info = "privatelink-nonce-prefix-v1".toByteArray(Charsets.UTF_8),
-        outputLength = 4
-    )
+    private var noncePrefix: ByteArray = deriveNoncePrefix(initialKey, 1L)
     private val replayLock = Any()
     private var highestSeqReceived: Long = -1L
     private var replayBitmap: Long = 0L
@@ -252,33 +248,63 @@ class SessionCipher(
     var keyEpoch: Long = 1L
         private set
 
-    fun encrypt(plaintext: ByteArray, aad: ByteArray? = null): EncryptedFrame {
+    private fun deriveNoncePrefix(key: ByteArray, epoch: Long): ByteArray =
+        CryptoEngine.hkdfSha256(
+            ikm = key,
+            salt = "$sessionId:$epoch".toByteArray(Charsets.UTF_8),
+            info = "privatelink-nonce-prefix-v1".toByteArray(Charsets.UTF_8),
+            outputLength = 4
+        )
+
+    fun encrypt(plaintext: ByteArray, aad: ByteArray? = null): EncryptedFrame = synchronized(cipherLock) {
         val seq = sendCounter.getAndIncrement()
         val nonce = ByteBuffer.allocate(12).put(noncePrefix).putLong(seq).array()
         val ciphertext = CryptoEngine.aesGcmEncrypt(activeKey, nonce, plaintext, aad)
-        return EncryptedFrame(seq, nonce, ciphertext)
+        EncryptedFrame(seq, nonce, ciphertext)
     }
 
-    fun decrypt(frame: EncryptedFrame, aad: ByteArray? = null): ByteArray {
-        checkReplayAndRecord(frame.sequenceNumber)
-        return CryptoEngine.aesGcmDecrypt(activeKey, frame.nonce, frame.ciphertext, aad)
+    fun decrypt(frame: EncryptedFrame, aad: ByteArray? = null): ByteArray = synchronized(cipherLock) {
+        checkReplay(frame.sequenceNumber)
+        val plaintext = CryptoEngine.aesGcmDecrypt(activeKey, frame.nonce, frame.ciphertext, aad)
+        recordReplay(frame.sequenceNumber)
+        plaintext
     }
 
-    fun rotateKey() {
+    fun rotateKey() = synchronized(cipherLock) {
         keyEpoch += 1L
         val next = CryptoEngine.rotateSessionKey(activeKey, keyEpoch)
+        val nextPrefix = deriveNoncePrefix(next, keyEpoch)
         activeKey.fill(0)
+        noncePrefix.fill(0)
         activeKey = next
+        noncePrefix = nextPrefix
         sendCounter.set(0L)
+        synchronized(replayLock) {
+            highestSeqReceived = -1L
+            replayBitmap = 0L
+        }
     }
 
-    fun wipe() {
+    fun wipe() = synchronized(cipherLock) {
         activeKey.fill(0)
+        noncePrefix.fill(0)
     }
 
-    private fun checkReplayAndRecord(seq: Long) {
+    private fun checkReplay(seq: Long) {
         synchronized(replayLock) {
             if (seq < 0) throw SecurityException("Negative sequence number rejected")
+            if (highestSeqReceived == -1L || seq > highestSeqReceived) return
+            val diff = highestSeqReceived - seq
+            if (diff >= 64L) throw SecurityException("Replay rejected: packet outside sliding window ($seq)")
+            val mask = 1L shl diff.toInt()
+            if ((replayBitmap and mask) != 0L) {
+                throw SecurityException("Replay rejected: duplicate sequence number ($seq)")
+            }
+        }
+    }
+
+    private fun recordReplay(seq: Long) {
+        synchronized(replayLock) {
             if (highestSeqReceived == -1L) {
                 highestSeqReceived = seq
                 replayBitmap = 1L
@@ -290,12 +316,10 @@ class SessionCipher(
                 highestSeqReceived = seq
             } else {
                 val diff = highestSeqReceived - seq
-                if (diff >= 64L) throw SecurityException("Replay rejected: packet outside sliding window ($seq)")
-                val mask = 1L shl diff.toInt()
-                if ((replayBitmap and mask) != 0L) {
-                    throw SecurityException("Replay rejected: duplicate sequence number ($seq)")
+                if (diff < 64L) {
+                    val mask = 1L shl diff.toInt()
+                    replayBitmap = replayBitmap or mask
                 }
-                replayBitmap = replayBitmap or mask
             }
         }
     }

@@ -76,9 +76,10 @@ class QrPairingManager {
     private val ttlMillis = 5 * 60 * 1000L // 5 minutes strict TTL
 
     fun issueToken(contactId: String, ed25519PublicHex: String, fingerprintHex: String): PairingToken {
+        val now = System.currentTimeMillis()
+        activeTokens.entries.removeIf { it.value.isExpired(now) || it.value.consumed }
         val bytes = ByteArray(16).also { random.nextBytes(it) }
         val tokenId = bytes.toHex()
-        val now = System.currentTimeMillis()
         val token = PairingToken(
             tokenId = tokenId,
             contactId = contactId,
@@ -101,16 +102,31 @@ class QrPairingManager {
         } else {
             tokenIdOrPayload.trim()
         }
-        val existing = activeTokens[tokenId]
-            ?: return Result.failure(IllegalArgumentException("Pairing token not recognized on this device."))
-        if (existing.consumed) {
-            return Result.failure(IllegalStateException("Pairing token already consumed."))
+        if (tokenId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Pairing token is empty."))
         }
-        if (existing.isExpired()) {
-            return Result.failure(IllegalStateException("Pairing token expired."))
+        var failure: Throwable? = null
+        val consumedToken = activeTokens.compute(tokenId) { _, existing ->
+            when {
+                existing == null -> {
+                    failure = IllegalArgumentException("Pairing token not recognized on this device.")
+                    null
+                }
+                existing.consumed -> {
+                    failure = IllegalStateException("Pairing token already consumed.")
+                    existing
+                }
+                existing.isExpired() -> {
+                    failure = IllegalStateException("Pairing token expired.")
+                    existing
+                }
+                else -> existing.copy(consumed = true)
+            }
         }
-        val consumedToken = existing.copy(consumed = true)
-        activeTokens[tokenId] = consumedToken
-        return Result.success(consumedToken)
+        return if (failure != null || consumedToken == null) {
+            Result.failure(failure ?: IllegalStateException("Pairing token unavailable."))
+        } else {
+            Result.success(consumedToken)
+        }
     }
 }

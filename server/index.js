@@ -26,12 +26,27 @@ import {
   generateChallengeNonce,
   isValidContactId,
   makeEvent,
-  parseEd25519PublicKey,
+  normalizeSpkiBase64,
   sanitizeId,
   VALID_REQUEST_TYPES,
   VALID_SIGNAL_KINDS,
   verifyEd25519ChallengeSignature,
 } from "./protocol.js";
+
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+const DEDUP_EVENT_TYPES = new Set([
+  "contact_request",
+  "contact_response",
+  "sync_request",
+  "communication_request",
+  "communication_response",
+  "signal",
+]);
 
 const PORT = Number(process.env.PORT || 10000);
 const MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -117,6 +132,12 @@ const wss = new WebSocketServer({
 });
 
 server.on("upgrade", (req, socket, head) => {
+  const origin = String(req.headers.origin || "").trim();
+  if (ALLOWED_ORIGINS.size > 0 && origin && !ALLOWED_ORIGINS.has(origin)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const pathname = new URL(req.url || "/", "http://localhost").pathname;
   if (pathname !== "/ws" && pathname !== "/") {
     socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
@@ -165,7 +186,7 @@ wss.on("connection", (ws) => {
     const eventId = sanitizeId(msg?.eventId || "", 96);
 
     try {
-      if (ws.authenticatedContactId && eventId) {
+      if (ws.authenticatedContactId && eventId && DEDUP_EVENT_TYPES.has(type)) {
         const fresh = await recordProcessedEvent(pool, eventId, ws.authenticatedContactId, type);
         if (!fresh) {
           ws.send(makeEvent("ack", { eventId, duplicate: true }));
@@ -176,8 +197,7 @@ wss.on("connection", (ws) => {
       switch (type) {
         // 1. Server-generated globally unique 12-digit Contact ID registration
         case "register": {
-          const spki = String(msg.publicKey || "").trim();
-          parseEd25519PublicKey(spki);
+          const spki = normalizeSpkiBase64(String(msg.publicKey || "").trim());
           const reg = await registerOrFetchIdentity(pool, {
             ed25519SpkiBase64: spki,
             x25519PublicHex: msg.x25519PublicHex || "",
@@ -238,8 +258,7 @@ wss.on("connection", (ws) => {
           }
 
           // Step 1: issue single-use cryptographic challenge nonce
-          const spki = String(msg.publicKey || "").trim();
-          parseEd25519PublicKey(spki);
+          const spki = normalizeSpkiBase64(String(msg.publicKey || "").trim());
 
           let contactId = sanitizeId(msg.contactId || msg.userId || "", 12);
           let identity = isValidContactId(contactId) ? await getIdentityByContactId(pool, contactId) : null;
@@ -254,7 +273,7 @@ wss.on("connection", (ws) => {
             });
             contactId = reg.contactId;
             identity = await getIdentityByContactId(pool, contactId);
-          } else if (identity.ed25519_spki_base64.trim() !== spki) {
+          } else if (normalizeSpkiBase64(identity.ed25519_spki_base64) !== spki) {
             ws.send(makeEvent("auth_error", { code: "key_mismatch", message: "Public key does not match Contact ID" }));
             return;
           }
@@ -281,8 +300,8 @@ wss.on("connection", (ws) => {
         // Legacy step 2 proof verification
         case "auth_proof": {
           const pending = ws.pendingAuth;
-          if (!pending) {
-            ws.send(makeEvent("auth_error", { code: "no_challenge", message: "Missing challenge" }));
+          if (!pending || typeof msg.signature !== "string" || msg.signature.trim().length === 0) {
+            ws.send(makeEvent("auth_error", { code: "no_challenge", message: "Missing challenge or signature" }));
             return;
           }
           const challengeB64 = await consumeAuthNonce(pool, pending.nonceId, pending.contactId);
@@ -293,6 +312,7 @@ wss.on("connection", (ws) => {
           }
           ws.authenticatedContactId = pending.contactId;
           addOnlineSocket(pending.contactId, ws);
+          await recordDeviceAuth(pool, pending.deviceId, pending.contactId, msg.deviceLabel || "Android");
           ws.send(makeEvent("auth_ok", { contactId: pending.contactId, userId: pending.contactId, online: true }));
           break;
         }
@@ -388,6 +408,10 @@ wss.on("connection", (ws) => {
             peerContactId: peerId,
             accept,
           });
+          if (!res.ok) {
+            ws.send(makeEvent("error", { code: res.error, message: "No pending incoming contact request" }));
+            return;
+          }
           ws.send(
             makeEvent("contact_response", {
               eventId,
@@ -578,14 +602,51 @@ wss.on("connection", (ws) => {
         case "call_accept":
         case "call_reject":
         case "call_cancel":
-        case "hangup":
+        case "hangup": {
+          if (!ws.authenticatedContactId) return;
+          const to = sanitizeId(msg.to || "", 12);
+          const callId = sanitizeId(msg.callId || "", 64);
+          if (!isValidContactId(to) || !callId) return;
+          sendToUser(to, makeEvent(type, { from: ws.authenticatedContactId, callId }));
+          break;
+        }
+
         case "sdp_offer":
-        case "sdp_answer":
+        case "sdp_answer": {
+          if (!ws.authenticatedContactId) return;
+          const to = sanitizeId(msg.to || "", 12);
+          const callId = sanitizeId(msg.callId || "", 64);
+          const sdp = typeof msg.description?.sdp === "string" ? msg.description.sdp : "";
+          if (!isValidContactId(to) || !callId || !sdp) return;
+          sendToUser(
+            to,
+            makeEvent(type, {
+              from: ws.authenticatedContactId,
+              callId,
+              description: { type: type === "sdp_offer" ? "offer" : "answer", sdp },
+            })
+          );
+          break;
+        }
+
         case "ice_candidate": {
           if (!ws.authenticatedContactId) return;
           const to = sanitizeId(msg.to || "", 12);
-          if (!isValidContactId(to)) return;
-          sendToUser(to, makeEvent(type, { ...msg, from: ws.authenticatedContactId }));
+          const callId = sanitizeId(msg.callId || "", 64);
+          const cand = typeof msg.candidate?.candidate === "string" ? msg.candidate.candidate : "";
+          if (!isValidContactId(to) || !callId || !cand || cand.includes(" typ relay ")) return;
+          sendToUser(
+            to,
+            makeEvent("ice_candidate", {
+              from: ws.authenticatedContactId,
+              callId,
+              candidate: {
+                candidate: cand,
+                sdpMid: String(msg.candidate?.sdpMid || "0").slice(0, 16),
+                sdpMLineIndex: Number.isInteger(msg.candidate?.sdpMLineIndex) ? msg.candidate.sdpMLineIndex : 0,
+              },
+            })
+          );
           break;
         }
 

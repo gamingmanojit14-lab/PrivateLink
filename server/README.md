@@ -13,7 +13,7 @@ Pure P2P WebRTC signaling, signed-nonce Ed25519 authentication, server-generated
 2. In Render Dashboard: **New → Blueprint** and select this repo using `server/render.yaml` (creates both PostgreSQL and the Node Web Service automatically), **or** create them manually:
    - Create a **PostgreSQL** database on Render.
    - Create a **Web Service** with **Root Directory:** `server`, **Build Command:** `npm install`, **Start Command:** `npm start`, **Health Check Path:** `/health`.
-   - Set environment variables: `DATABASE_URL` (Internal Database URL), `PG_SSL=true`.
+   - Set environment variables: `DATABASE_URL` (Internal Database URL), `PG_SSL=true` (verified TLS is enabled by default; set `PG_SSL_ALLOW_SELF_SIGNED=true` only if your PostgreSQL instance uses a self-signed certificate). Optional: `ALLOWED_ORIGINS` (comma-separated WebSocket upgrade origins when accessed from browser clients).
 3. The server automatically applies `schema.sql` idempotently on startup (`CREATE TABLE IF NOT EXISTS`).
 
 ## PostgreSQL Backup & Restore

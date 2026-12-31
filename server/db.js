@@ -8,6 +8,7 @@ import {
   generateUniqueContactIdCandidate,
   isPublicKeyMismatch,
   isValidContactId,
+  normalizeSpkiBase64,
   parseEd25519PublicKey,
   REQUEST_TTL_MS,
   sanitizeDisplayName,
@@ -22,9 +23,10 @@ export function createPool() {
     throw new Error("DATABASE_URL environment variable is required.");
   }
   const useSsl = process.env.PG_SSL !== "false";
+  const allowSelfSigned = process.env.PG_SSL_ALLOW_SELF_SIGNED === "true";
   return new Pool({
     connectionString,
-    ssl: useSsl ? { rejectUnauthorized: false } : false,
+    ssl: useSsl ? { rejectUnauthorized: !allowSelfSigned } : false,
     max: 15,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
@@ -96,7 +98,9 @@ export async function registerOrFetchIdentity(pool, { ed25519SpkiBase64, x25519P
         await client.query(
           `INSERT INTO devices (device_id, contact_id, device_label, last_auth_at)
            VALUES ($1, $2, $3, NOW())
-           ON CONFLICT (device_id) DO UPDATE SET last_auth_at = NOW()`,
+           ON CONFLICT (device_id)
+           DO UPDATE SET last_auth_at = NOW()
+           WHERE devices.contact_id = EXCLUDED.contact_id`,
           [deviceId.slice(0, 64), row.contact_id, sanitizeDisplayName(deviceLabel) || "Android"]
         );
       }
@@ -191,7 +195,8 @@ export async function recordDeviceAuth(pool, deviceId, contactId, label = "Andro
     `INSERT INTO devices (device_id, contact_id, device_label, last_auth_at)
      VALUES ($1, $2, $3, NOW())
      ON CONFLICT (device_id)
-     DO UPDATE SET contact_id = EXCLUDED.contact_id, last_auth_at = NOW()`,
+     DO UPDATE SET last_auth_at = NOW(), device_label = EXCLUDED.device_label
+     WHERE devices.contact_id = EXCLUDED.contact_id`,
     [deviceId.slice(0, 64), contactId, sanitizeDisplayName(label) || "Android"]
   );
 }
@@ -292,10 +297,13 @@ export async function respondToContactRequest(pool, { responderContactId, peerCo
     const vPeer = await bumpSyncVersion(client, peerContactId);
 
     const existingResp = await client.query(
-      "SELECT peer_ed25519_spki_b64 FROM contact_relationships WHERE owner_contact_id = $1 AND peer_contact_id = $2",
+      "SELECT peer_ed25519_spki_b64, status FROM contact_relationships WHERE owner_contact_id = $1 AND peer_contact_id = $2 FOR UPDATE",
       [responderContactId, peerContactId]
     );
-    const respKeyMismatch = existingResp.rows.length > 0 && isPublicKeyMismatch(existingResp.rows[0].peer_ed25519_spki_b64, peerId.rows[0].ed25519_spki_base64);
+    if (existingResp.rows.length === 0 || existingResp.rows[0].status !== "PENDING_IN") {
+      return { ok: false, error: "no_pending_request" };
+    }
+    const respKeyMismatch = isPublicKeyMismatch(existingResp.rows[0].peer_ed25519_spki_b64, peerId.rows[0].ed25519_spki_base64);
 
     await client.query(
       `UPDATE contact_relationships
@@ -306,10 +314,11 @@ export async function respondToContactRequest(pool, { responderContactId, peerCo
     await client.query(
       `UPDATE contact_relationships
        SET status = $3, version = $4, updated_at = NOW()
-       WHERE owner_contact_id = $1 AND peer_contact_id = $2`,
+       WHERE owner_contact_id = $1 AND peer_contact_id = $2 AND status = 'PENDING_OUT'`,
       [peerContactId, responderContactId, newStatus, vPeer]
     );
     return {
+      ok: true,
       status: newStatus,
       responder: respId.rows[0],
       peer: peerId.rows[0],
@@ -432,7 +441,16 @@ export async function reconcileClientRecoveryAndBuildSnapshot(pool, { contactId,
            WHERE owner_contact_id = $1 AND peer_contact_id = $2`,
           [contactId, peerId]
         );
-        const incomingSpki = typeof item?.ed25519SpkiBase64 === "string" ? item.ed25519SpkiBase64.trim() : "";
+        const rawSpki = typeof item?.ed25519SpkiBase64 === "string" ? item.ed25519SpkiBase64.trim() : "";
+        let incomingSpki = "";
+        if (rawSpki) {
+          try {
+            incomingSpki = normalizeSpkiBase64(rawSpki);
+          } catch {
+            // Skip invalid/corrupted public key payloads instead of poisoning DB records
+            continue;
+          }
+        }
         const incomingName = sanitizeDisplayName(item?.displayName || "");
         const incomingFp = typeof item?.fingerprintHex === "string" ? item.fingerprintHex.trim().slice(0, 128) : "";
         const incomingStatus = ["PENDING_OUT", "PENDING_IN", "ACCEPTED", "REJECTED"].includes(item?.status)
@@ -450,7 +468,7 @@ export async function reconcileClientRecoveryAndBuildSnapshot(pool, { contactId,
           restoredCount++;
         } else {
           const row = existing.rows[0];
-          if (isPublicKeyMismatch(row.peer_ed25519_spki_b64, incomingSpki)) {
+          if (incomingSpki && isPublicKeyMismatch(row.peer_ed25519_spki_b64, incomingSpki)) {
             conflicts.push({ peerContactId: peerId, reason: "public_key_mismatch" });
             await client.query(
               `UPDATE contact_relationships SET key_mismatch_detected = TRUE, updated_at = NOW()

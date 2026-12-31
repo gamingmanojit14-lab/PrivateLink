@@ -231,9 +231,13 @@ fun CommunicationRequestOverlay(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "No microphone, camera, chat, or media transfer starts until you accept. Expires in ${remainingSec}s.",
+                    text = if (remainingSec > 0L) {
+                        "No microphone, camera, chat, or media transfer starts until you accept. Expires in ${remainingSec}s."
+                    } else {
+                        "This request has expired and can no longer be accepted."
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = if (remainingSec > 0L) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center
                 )
                 Row(
@@ -247,10 +251,11 @@ fun CommunicationRequestOverlay(
                             .testTag("comm_request_reject_button"),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Text("Reject", color = MaterialTheme.colorScheme.error)
+                        Text(if (remainingSec > 0L) "Reject" else "Dismiss", color = MaterialTheme.colorScheme.error)
                     }
                     Button(
                         onClick = onAccept,
+                        enabled = remainingSec > 0L,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("comm_request_accept_button"),

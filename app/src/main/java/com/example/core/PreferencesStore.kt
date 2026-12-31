@@ -98,4 +98,11 @@ class PreferencesStore(private val context: Context) {
             it[Keys.LAST_SYNC_AT] = syncedAtMillis
         }
     }
+
+    suspend fun resetSyncCheckpoint() {
+        context.privateLinkPrefs.edit {
+            it.remove(Keys.LAST_SYNC_VERSION)
+            it.remove(Keys.LAST_SYNC_AT)
+        }
+    }
 }

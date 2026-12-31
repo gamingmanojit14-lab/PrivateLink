@@ -103,8 +103,8 @@ class RenderWebSocketSignalingClient(
 
     override suspend fun checkHealth(): HealthCheckResult = withContext(Dispatchers.IO) {
         val url = _config.value.healthUrl
-        if (!url.startsWith("https://") && !url.startsWith("http://")) {
-            return@withContext HealthCheckResult(false, 0, 0L, "Invalid health URL").also {
+        if (!url.startsWith("https://")) {
+            return@withContext HealthCheckResult(false, 0, 0L, "Insecure or invalid health URL (HTTPS required)").also {
                 _lastHealthCheck.value = it
             }
         }
@@ -154,9 +154,9 @@ class RenderWebSocketSignalingClient(
         challengeSigner: suspend (ByteArray) -> ByteArray?
     ) {
         val wsUrl = _config.value.serverUrl.trim()
-        if (!wsUrl.startsWith("wss://") && !wsUrl.startsWith("ws://")) {
+        if (!wsUrl.startsWith("wss://")) {
             _connectionState.value = SignalingConnectionState.UNCONFIGURED
-            _lastError.value = "Invalid WebSocket URL scheme."
+            _lastError.value = "Insecure WebSocket URL rejected (WSS/TLS required)."
             return
         }
 
@@ -618,22 +618,27 @@ class RenderWebSocketSignalingClient(
 
             "communication_request" -> {
                 val reqId = obj.optString("requestId", "")
-                val from = obj.optString("fromContactId", obj.optString("from", ""))
-                if (reqId.isNotBlank() && from.isNotBlank()) {
-                    logEvent("ws#${gen} <- communication_request type=${obj.optString("requestType")}")
+                val from = obj.optString("fromContactId", obj.optString("from", "")).filter { it.isDigit() }
+                val reqType = obj.optString("requestType", "").lowercase(Locale.US)
+                val expiresAt = obj.optLong("expiresAt", 0L)
+                val validType = reqType == "chat" || reqType == "audio" || reqType == "video" || reqType == "media_transfer"
+                if (reqId.isNotBlank() && from.length == 12 && validType && expiresAt > System.currentTimeMillis()) {
+                    logEvent("ws#${gen} <- communication_request type=$reqType")
                     scope.launch {
                         _events.emit(
                             SignalingEvent.CommunicationRequestReceived(
                                 requestId = reqId,
                                 fromContactId = from,
-                                fromDisplayName = obj.optString("fromDisplayName", from),
+                                fromDisplayName = obj.optString("fromDisplayName", from).take(80),
                                 fromPublicKeyBase64 = obj.optString("fromPublicKey", ""),
-                                requestType = obj.optString("requestType", "audio"),
-                                expiresAt = obj.optLong("expiresAt", System.currentTimeMillis() + 60_000L),
+                                requestType = reqType,
+                                expiresAt = expiresAt,
                                 version = obj.optLong("version", 1L)
                             )
                         )
                     }
+                } else {
+                    logEvent("ws#${gen} dropped malformed/expired communication_request")
                 }
             }
 
@@ -707,10 +712,10 @@ class RenderWebSocketSignalingClient(
 
             "incoming_call" -> {
                 val callId = obj.optString("callId", "")
-                val from = obj.optString("from", "")
+                val from = obj.optString("from", "").filter { it.isDigit() }
                 val mode = obj.optString("mode", "audio")
                 val callerKey = obj.optString("callerPublicKey", "")
-                if (callId.isNotBlank() && from.isNotBlank()) {
+                if (callId.isNotBlank() && from.length == 12) {
                     logEvent("ws#${gen} <- incoming_call ($mode)")
                     scope.launch {
                         _events.emit(SignalingEvent.IncomingCall(callId, from, mode, callerKey))
@@ -904,11 +909,13 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendRawJson(rawJson: String): Boolean {
+        if (_authState.value != SignalingAuthState.AUTHENTICATED) return false
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
         return sendJson(obj)
     }
 
     override suspend fun sendContactRequest(toContactId: String, displayName: String, eventId: String): Boolean {
+        if (_authState.value != SignalingAuthState.AUTHENTICATED) return false
         val cleanTo = toContactId.filter { it.isDigit() }
         if (cleanTo.length != 12) return false
         val sent = sendJson(
@@ -923,6 +930,7 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendContactResponse(peerContactId: String, accept: Boolean, eventId: String): Boolean {
+        if (_authState.value != SignalingAuthState.AUTHENTICATED) return false
         val cleanTo = peerContactId.filter { it.isDigit() }
         if (cleanTo.length != 12) return false
         val sent = sendJson(
@@ -937,6 +945,7 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendSyncRequest(lastSyncVersion: Long, localContacts: JSONArray, eventId: String): Boolean {
+        if (_authState.value != SignalingAuthState.AUTHENTICATED) return false
         val sent = sendJson(
             JSONObject()
                 .put("type", "sync_request")
@@ -954,6 +963,7 @@ class RenderWebSocketSignalingClient(
         requestType: String,
         eventId: String
     ): Boolean {
+        if (_authState.value != SignalingAuthState.AUTHENTICATED) return false
         val cleanTo = toContactId.filter { it.isDigit() }
         if (cleanTo.length != 12) return false
         val sent = sendJson(
@@ -969,6 +979,7 @@ class RenderWebSocketSignalingClient(
     }
 
     override suspend fun sendCommunicationResponse(requestId: String, accept: Boolean, eventId: String): Boolean {
+        if (_authState.value != SignalingAuthState.AUTHENTICATED) return false
         val sent = sendJson(
             JSONObject()
                 .put("type", "communication_response")

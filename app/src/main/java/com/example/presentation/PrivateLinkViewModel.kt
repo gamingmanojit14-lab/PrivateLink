@@ -294,11 +294,15 @@ class PrivateLinkViewModel(
             }
 
             DataChannelSessionCrypto.FRAME_CIPHERTEXT -> {
-                session.decryptText(rawBytes).onSuccess { text ->
+                val callAad = curr.callId.toByteArray(Charsets.UTF_8)
+                session.decryptText(rawBytes, aad = callAad).onSuccess { text ->
                     when {
                         text.startsWith(DataChannelSessionCrypto.PING_PREFIX) -> {
                             val pingId = text.removePrefix(DataChannelSessionCrypto.PING_PREFIX)
-                            val pongWire = session.encryptText(DataChannelSessionCrypto.PONG_PREFIX + pingId)
+                            val pongWire = session.encryptText(
+                                DataChannelSessionCrypto.PONG_PREFIX + pingId,
+                                aad = callAad
+                            )
                             val replied = pongWire != null && webrtc.sendBinaryFrame(pongWire)
                             webrtc.updateDataChannelTestStatus(
                                 if (replied) "Verified (received ping $pingId & sent ACK)"
@@ -523,6 +527,7 @@ class PrivateLinkViewModel(
                             CommunicationRequestStatus.valueOf(event.status.uppercase())
                         }.getOrDefault(CommunicationRequestStatus.REJECTED)
                         viewModelScope.launch {
+                            val localReq = repo.getCommunicationRequest(event.requestId)
                             repo.updateCommunicationRequestStatus(event.requestId, status)
                             if (_incomingCommRequest.value?.requestId == event.requestId &&
                                 status != CommunicationRequestStatus.PENDING
@@ -531,11 +536,21 @@ class PrivateLinkViewModel(
                             }
                             when (status) {
                                 CommunicationRequestStatus.ACCEPTED -> {
-                                    _transientNotice.value = "Peer accepted ${event.requestType} request."
-                                    val contact = contacts.value.firstOrNull { it.contactId == event.peerContactId }
-                                    if (contact != null && (event.requestType == "audio" || event.requestType == "video")) {
-                                        val media = if (event.requestType == "video") CallMediaType.VIDEO else CallMediaType.AUDIO
-                                        startCall(contact, media)
+                                    // Guard against unsolicited/spoofed responses opening mic/camera:
+                                    // only start a call for a matching local outgoing PENDING request.
+                                    if (localReq != null &&
+                                        !localReq.isIncoming &&
+                                        localReq.status == CommunicationRequestStatus.PENDING &&
+                                        (event.peerContactId.isBlank() || event.peerContactId == localReq.peerContactId)
+                                    ) {
+                                        _transientNotice.value = "Peer accepted ${localReq.type.wireName} request."
+                                        val contact = contacts.value.firstOrNull { it.contactId == localReq.peerContactId }
+                                        if (contact != null && (localReq.type == CommunicationRequestType.AUDIO || localReq.type == CommunicationRequestType.VIDEO)) {
+                                            val media = if (localReq.type == CommunicationRequestType.VIDEO) CallMediaType.VIDEO else CallMediaType.AUDIO
+                                            startCall(contact, media)
+                                        }
+                                    } else {
+                                        webrtc.logDiagnosticEvent("Ignored unsolicited communication_response id=${event.requestId}")
                                     }
                                 }
                                 CommunicationRequestStatus.REJECTED ->
@@ -1039,6 +1054,10 @@ class PrivateLinkViewModel(
             val item = _incomingCommRequest.value?.takeIf { it.requestId == requestId }
                 ?: repo.getCommunicationRequest(requestId)
                 ?: return@launch
+            if (!item.isIncoming) {
+                webrtc.logDiagnosticEvent("Ignored respond attempt for outgoing request id=$requestId")
+                return@launch
+            }
             if (accept && item.expiresAt <= System.currentTimeMillis()) {
                 repo.updateCommunicationRequestStatus(requestId, CommunicationRequestStatus.EXPIRED)
                 _incomingCommRequest.value = null
@@ -1303,24 +1322,45 @@ class PrivateLinkViewModel(
         val id = FormatUtils.normalizeContactId(contactIdInput)
         if (!FormatUtils.isValidContactId(id)) return "Enter a valid 12-digit Contact ID."
         if (displayName.trim().isEmpty()) return "Enter a display name."
+        val cleanEd = ed25519PublicHex.trim().lowercase().replace(" ", "")
+        if (cleanEd.isNotEmpty() && (cleanEd.length != 64 || !cleanEd.all { it in '0'..'9' || it in 'a'..'f' })) {
+            return "Ed25519 public key must be empty or exactly 64 hex characters."
+        }
         viewModelScope.launch {
-            val cleanEd = ed25519PublicHex.trim().lowercase().replace(" ", "")
-            val fpSource = runCatching {
-                if (cleanEd.length == 64) cleanEd.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                else id.toByteArray(Charsets.UTF_8)
-            }.getOrDefault(id.toByteArray(Charsets.UTF_8))
-            val fp = CryptoEngine.identityFingerprintHex(id, fpSource)
-            repo.upsertContact(
-                PeerContact(
+            val existing = contacts.value.firstOrNull { it.contactId == id }
+            if (existing != null && cleanEd.isNotEmpty() && existing.ed25519PublicHex.length == 64 &&
+                existing.ed25519PublicHex.lowercase() != cleanEd
+            ) {
+                // Never silently replace a pinned trusted key — flag warning for explicit verification
+                val trust = repo.upsertContactWithTrustCheck(
                     contactId = id,
                     displayName = displayName.trim(),
-                    ed25519PublicHex = cleanEd,
-                    x25519PublicHex = "",
-                    fingerprintHex = fp,
-                    privateNote = privateNote.trim(),
-                    isVerified = isVerified
+                    incomingEd25519Hex = cleanEd
                 )
-            )
+                if (trust.keyMismatchDetected) {
+                    _transientNotice.value = "Security warning: Public key differs from pinned key. Original key preserved."
+                }
+            } else {
+                val fpSource = runCatching {
+                    if (cleanEd.length == 64) cleanEd.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                    else id.toByteArray(Charsets.UTF_8)
+                }.getOrDefault(id.toByteArray(Charsets.UTF_8))
+                val fp = CryptoEngine.identityFingerprintHex(id, fpSource)
+                repo.upsertContact(
+                    PeerContact(
+                        contactId = id,
+                        displayName = displayName.trim(),
+                        ed25519PublicHex = cleanEd,
+                        x25519PublicHex = existing?.x25519PublicHex.orEmpty(),
+                        fingerprintHex = fp,
+                        privateNote = privateNote.trim(),
+                        isVerified = isVerified,
+                        relationshipStatus = existing?.relationshipStatus ?: ContactRelationshipStatus.ACCEPTED,
+                        keyMismatchWarning = existing?.keyMismatchWarning ?: false,
+                        version = existing?.version ?: 1L
+                    )
+                )
+            }
             signaling.lookupUser(id)
         }
         return null
@@ -1356,7 +1396,7 @@ class PrivateLinkViewModel(
             // Encrypt payload with X25519+HKDF-derived SessionCipher strictly for direct WebRTC DataChannel
             val crypto = dcCrypto
             val encryptedWire = if (crypto != null && crypto.isReady) {
-                crypto.encryptText(clean, aad = null)
+                crypto.encryptText(clean, aad = crypto.callId.toByteArray(Charsets.UTF_8))
             } else null
 
             val sentDirect = if (encryptedWire != null) {
@@ -1379,10 +1419,30 @@ class PrivateLinkViewModel(
     fun sendAttachment(context: Context, peerContactId: String, uri: Uri, type: MessageType) {
         viewModelScope.launch(Dispatchers.IO) {
             val meta = resolveUriMetadata(context, uri)
-            val bytes = runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull() ?: ByteArray(0)
-            val sha = CryptoEngine.sha256(bytes).toHex()
+            // Sanitize display filename against path traversal characters
+            val safeName = meta.first
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .replace("..", "")
+                .ifBlank { "attachment" }
+                .take(120)
+
+            // Stream file through SHA-256 with a small 8 KB buffer (prevents OOM crashes on large media!)
+            var totalBytes = 0L
+            val sha = runCatching {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        digest.update(buf, 0, read)
+                        totalBytes += read
+                    }
+                    digest.digest().toHex()
+                } ?: ""
+            }.getOrDefault("")
+            val resolvedBytes = totalBytes.coerceAtLeast(meta.second)
             val msgId = UUID.randomUUID().toString()
             val transferId = UUID.randomUUID().toString()
 
@@ -1391,11 +1451,11 @@ class PrivateLinkViewModel(
                 peerContactId = peerContactId,
                 isOutgoing = true,
                 type = type,
-                body = meta.first,
-                attachmentName = meta.first,
+                body = safeName,
+                attachmentName = safeName,
                 attachmentUri = uri.toString(),
                 attachmentSha256 = sha,
-                attachmentBytes = bytes.size.toLong().coerceAtLeast(meta.second),
+                attachmentBytes = resolvedBytes,
                 status = DeliveryStatus.LOCAL_QUEUED,
                 timestamp = System.currentTimeMillis(),
                 encryptedByAesGcm = true
@@ -1405,19 +1465,23 @@ class PrivateLinkViewModel(
             val transfer = FileTransferItem(
                 id = transferId,
                 peerContactId = peerContactId,
-                fileName = meta.first,
-                totalBytes = bytes.size.toLong().coerceAtLeast(meta.second),
+                fileName = safeName,
+                totalBytes = resolvedBytes,
                 transferredBytes = 0L,
                 speedBytesPerSec = 0L,
                 direction = TransferDirection.OUTGOING,
-                status = if (bytes.isNotEmpty()) TransferStatus.PAUSED else TransferStatus.FAILED,
+                status = if (sha.isNotEmpty() && resolvedBytes > 0L) TransferStatus.PAUSED else TransferStatus.FAILED,
                 sha256Expected = sha,
                 sha256Verified = false,
                 updatedAt = System.currentTimeMillis()
             )
             repo.upsertTransfer(transfer)
             withContext(Dispatchers.Main) {
-                _transientNotice.value = "Queued locally with SHA-256 hash. Sends strictly over P2P DataChannel."
+                _transientNotice.value = if (sha.isNotEmpty()) {
+                    "Queued locally with SHA-256 hash. Sends strictly over P2P DataChannel."
+                } else {
+                    "Could not read selected file."
+                }
             }
         }
     }
@@ -1726,7 +1790,10 @@ class PrivateLinkViewModel(
             return
         }
         val pingId = UUID.randomUUID().toString().take(8)
-        val encrypted = crypto.encryptText("${DataChannelSessionCrypto.PING_PREFIX}$pingId")
+        val encrypted = crypto.encryptText(
+            "${DataChannelSessionCrypto.PING_PREFIX}$pingId",
+            aad = crypto.callId.toByteArray(Charsets.UTF_8)
+        )
         val sent = encrypted != null && webrtc.sendBinaryFrame(encrypted)
         if (sent) {
             pendingTestPingId = pingId
@@ -1751,12 +1818,17 @@ class PrivateLinkViewModel(
         viewModelScope.launch {
             connectedForUserId = null
             hasShownInitialAuthNotice = false
+            helloSentForCallId = null
+            _incomingCommRequest.value = null
+            _onlinePresence.value = emptyMap()
+            _activeCall.value = ActiveCallUiState.Idle
             signaling.disconnect()
             pendingIncomingOffer = null
             pendingTestPingId = null
             dcCrypto?.wipe()
             dcCrypto = null
             webrtc.closePeerConnection()
+            prefs.resetSyncCheckpoint()
             repo.wipeLocalAccount()
         }
     }

@@ -58,7 +58,14 @@ class DataChannelSessionCrypto(
         return runCatching {
             val remotePub = text.substring(sep + 1).hexToBytes()
             require(remotePub.size == 32) { "X25519 public key must be 32 bytes" }
+            if (remotePub.all { it == 0.toByte() }) {
+                throw SecurityException("Rejected low-order X25519 peer public key")
+            }
             val shared = CryptoEngine.x25519Agree(kp.privateKey, remotePub)
+            if (shared.all { it == 0.toByte() }) {
+                shared.fill(0)
+                throw SecurityException("Rejected low-order X25519 peer public key")
+            }
             val saltBytes = if (pairContextCopy != null) {
                 callId.toByteArray(Charsets.UTF_8) + pairContextCopy
             } else {
