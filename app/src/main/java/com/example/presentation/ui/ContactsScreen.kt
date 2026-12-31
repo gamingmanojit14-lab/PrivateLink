@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -68,6 +69,7 @@ import com.example.R
 import com.example.core.FormatUtils
 import com.example.domain.AccountProfile
 import com.example.domain.CallMediaType
+import com.example.domain.ContactRequestItem
 import com.example.domain.PeerContact
 import com.example.security.PairPipelineKey
 import com.example.ui.theme.LocalSemanticColors
@@ -78,8 +80,11 @@ import com.example.ui.theme.TabularMonoStyle
 fun ContactsScreen(
     localAccount: AccountProfile,
     contacts: List<PeerContact>,
+    contactRequests: List<ContactRequestItem> = emptyList(),
     onOpenContact: (PeerContact) -> Unit,
     onSaveContact: (String, String, String, String, Boolean) -> String?,
+    onAcceptContactRequest: (String) -> Unit = {},
+    onRejectContactRequest: (String) -> Unit = {},
     onRefreshPresence: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
@@ -140,6 +145,63 @@ fun ContactsScreen(
                         .testTag("contacts_search_input")
                 )
             }
+            if (contactRequests.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Pending Contact Requests (${contactRequests.size})",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                    )
+                }
+                items(contactRequests, key = { "req_${it.requestId}" }) { req ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(req.peerDisplayName, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "${FormatUtils.formatContactId(req.peerContactId)} · " +
+                                        if (req.isIncoming) "Incoming request" else "Awaiting acceptance",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (req.isIncoming) {
+                                TextButton(
+                                    onClick = { onRejectContactRequest(req.peerContactId) },
+                                    modifier = Modifier.testTag("reject_contact_req_${req.peerContactId}")
+                                ) {
+                                    Text("Reject", color = MaterialTheme.colorScheme.error)
+                                }
+                                Button(
+                                    onClick = { onAcceptContactRequest(req.peerContactId) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("accept_contact_req_${req.peerContactId}")
+                                ) {
+                                    Text("Accept")
+                                }
+                            } else {
+                                StatusPill(
+                                    label = "Pending",
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (filtered.isEmpty()) {
                 item {
                     EmptyStateView(
@@ -186,13 +248,21 @@ fun ContactsScreen(
                             )
                         }
                         val semantic = LocalSemanticColors.current
-                        StatusPill(
-                            label = stringResource(if (contact.isVerified) R.string.contact_verified else R.string.contact_unverified),
-                            containerColor = if (contact.isVerified) semantic.verifiedContainer
-                            else MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = if (contact.isVerified) semantic.verified
-                            else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (contact.keyMismatchWarning) {
+                            StatusPill(
+                                label = "Key Warning",
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        } else {
+                            StatusPill(
+                                label = stringResource(if (contact.isVerified) R.string.contact_verified else R.string.contact_unverified),
+                                containerColor = if (contact.isVerified) semantic.verifiedContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = if (contact.isVerified) semantic.verified
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                 }
@@ -225,7 +295,9 @@ fun ContactDetailScreen(
     onToggleVerified: () -> Unit,
     onSaveEdit: (String, String, String, String, Boolean) -> String?,
     onDelete: () -> Unit,
-    onShowNotice: (String) -> Unit
+    onShowNotice: (String) -> Unit,
+    onSendContactRequest: () -> Unit = {},
+    onDismissKeyMismatchWarning: () -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val clipboard = LocalClipboardManager.current
@@ -311,6 +383,60 @@ fun ContactDetailScreen(
                 ) {
                     Icon(Icons.Outlined.Videocam, contentDescription = stringResource(R.string.call_video), modifier = Modifier.size(18.dp))
                 }
+            }
+
+            if (contact.keyMismatchWarning) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.WarningAmber,
+                                contentDescription = "Key mismatch warning",
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Trusted Key Mismatch Warning",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Text(
+                            text = "This peer presented a different Ed25519 public key than your pinned trusted key. PrivateLink preserved your original trusted key. Verify fingerprints in person before clearing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        OutlinedButton(
+                            onClick = onDismissKeyMismatchWarning,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("dismiss_key_mismatch_button")
+                        ) {
+                            Text("Verified fingerprint — Clear warning")
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onSendContactRequest,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("send_contact_request_button")
+            ) {
+                Icon(Icons.Outlined.PersonAddAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Send Mutual Contact Request via Server")
             }
 
             // Shared Pipeline Key Card (identical on both devices)

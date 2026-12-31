@@ -62,6 +62,7 @@ import com.example.R
 import com.example.core.FormatUtils
 import com.example.domain.AccountProfile
 import com.example.domain.FileTransferItem
+import com.example.domain.SyncRecoveryStatus
 import com.example.domain.TransferStatus
 import com.example.notifications.NotificationHelper
 import com.example.security.KeystoreCapabilities
@@ -92,7 +93,9 @@ fun StatusDiagnosticsScreen(
     onReconnectSignaling: () -> Unit,
     onIceRestart: () -> Unit,
     onSendTestPing: () -> Unit,
-    onShowNotice: (String) -> Unit
+    onShowNotice: (String) -> Unit,
+    syncStatus: SyncRecoveryStatus = SyncRecoveryStatus(),
+    onSyncRecoverNow: () -> Unit = {}
 ) {
     val clipboard = LocalClipboardManager.current
     val semantic = LocalSemanticColors.current
@@ -197,6 +200,72 @@ fun StatusDiagnosticsScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text(stringResource(R.string.status_transfers_cta), maxLines = 1)
                             }
+                        }
+                    }
+                }
+            }
+
+            // Self-Recovery & Sync Status Card
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Self-Recovery & Sync",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            StatusPill(
+                                label = syncStatus.lastRecoveryState.take(18),
+                                containerColor = if (syncStatus.keyConflictsCount > 0) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else if (syncStatus.lastRecoveryState.startsWith("SYNCED")) {
+                                    semantic.verifiedContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                contentColor = if (syncStatus.keyConflictsCount > 0) {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                } else if (syncStatus.lastRecoveryState.startsWith("SYNCED")) {
+                                    semantic.verified
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        DiagnosticRow(
+                            "Device ID",
+                            syncStatus.deviceId.takeIf { it.isNotBlank() }?.take(18)?.plus("…") ?: "Pending"
+                        )
+                        DiagnosticRow("Sync Version", "v${syncStatus.lastSyncVersion}")
+                        DiagnosticRow(
+                            "Last Successful Sync",
+                            if (syncStatus.lastSyncAtMillis > 0L) formatClockTime(syncStatus.lastSyncAtMillis) else "Not yet synced"
+                        )
+                        DiagnosticRow("Pending Outbox Queue", syncStatus.pendingOutboxCount.toString())
+                        DiagnosticRow("Restored Contacts", syncStatus.restoredContactsCount.toString())
+                        DiagnosticRow("Key Conflicts", syncStatus.keyConflictsCount.toString())
+                        Button(
+                            onClick = onSyncRecoverNow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("sync_recover_now_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Sync & Recover Now")
                         }
                     }
                 }

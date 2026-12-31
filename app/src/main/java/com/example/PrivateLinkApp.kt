@@ -12,6 +12,7 @@ import com.example.security.AndroidKeystoreVault
 import com.example.security.QrPairingManager
 import com.example.signaling.RenderWebSocketSignalingClient
 import com.example.signaling.SignalingClient
+import com.example.sync.SyncRecoveryWorker
 import com.example.webrtc.PrivateLinkWebRtcEngine
 
 class PrivateLinkContainer(context: Context) {
@@ -26,6 +27,10 @@ class PrivateLinkContainer(context: Context) {
         messageDao = database.messageDao(),
         callRecordDao = database.callRecordDao(),
         fileTransferDao = database.fileTransferDao(),
+        contactRequestDao = database.contactRequestDao(),
+        communicationRequestDao = database.communicationRequestDao(),
+        pendingSyncEventDao = database.pendingSyncEventDao(),
+        deviceSyncStateDao = database.deviceSyncStateDao(),
         vault = keystoreVault
     )
 
@@ -43,5 +48,6 @@ class PrivateLinkApp : Application() {
         super.onCreate()
         NotificationHelper.createChannels(this)
         container = PrivateLinkContainer(this)
+        SyncRecoveryWorker.schedulePeriodic(this)
     }
 }

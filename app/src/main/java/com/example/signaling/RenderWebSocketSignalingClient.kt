@@ -22,6 +22,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -98,6 +99,7 @@ class RenderWebSocketSignalingClient(
     private var cachedUserId: String = ""
     private var cachedSpkiBase64: String = ""
     private var cachedSigner: (suspend (ByteArray) -> ByteArray?)? = null
+    private val seenEventIds = LinkedHashSet<String>()
 
     override suspend fun checkHealth(): HealthCheckResult = withContext(Dispatchers.IO) {
         val url = _config.value.healthUrl
@@ -433,9 +435,23 @@ class RenderWebSocketSignalingClient(
         val json = JSONObject()
             .put("type", "auth_start")
             .put("userId", cachedUserId)
+            .put("contactId", cachedUserId)
             .put("publicKey", cachedSpkiBase64)
         val sent = sendJson(json, expectedGen = gen)
         if (sent) logEvent("ws#${gen} -> auth_start")
+    }
+
+    private fun isDuplicateEvent(eventId: String): Boolean {
+        if (eventId.isBlank()) return false
+        synchronized(seenEventIds) {
+            if (seenEventIds.contains(eventId)) return true
+            if (seenEventIds.size >= 512) {
+                val it = seenEventIds.iterator()
+                if (it.hasNext()) { it.next(); it.remove() }
+            }
+            seenEventIds.add(eventId)
+            return false
+        }
     }
 
     private fun handleIncomingJson(gen: Long, raw: String) {
@@ -444,18 +460,34 @@ class RenderWebSocketSignalingClient(
             scope.launch { _events.emit(SignalingEvent.ProtocolError("Malformed JSON")) }
             return
         }
-        when (val type = obj.optString("type", "")) {
+        val eventId = obj.optString("eventId", "")
+        val type = obj.optString("type", "")
+        if (type != "ack" && type != "heartbeat_ack" && eventId.isNotBlank() && isDuplicateEvent(eventId)) {
+            logEvent("ws#${gen} ignored duplicate event=$type")
+            return
+        }
+        when (type) {
+            "register_ok" -> {
+                val cid = obj.optString("contactId", obj.optString("userId", cachedUserId))
+                val fp = obj.optString("fingerprintHex", "")
+                val ver = obj.optLong("version", 1L)
+                val created = obj.optBoolean("created", false)
+                logEvent("ws#${gen} <- register_ok id=${cid.takeLast(4)} created=$created")
+                scope.launch { _events.emit(SignalingEvent.RegisterOk(cid, fp, ver, created)) }
+            }
+
             "auth_challenge" -> {
                 val challengeB64 = obj.optString("challenge", "")
+                val nonceId = obj.optString("nonceId", "")
                 if (challengeB64.isBlank()) {
                     _authState.value = SignalingAuthState.FAILED
                     _lastError.value = "Empty auth_challenge from server."
                     return
                 }
                 _authState.value = SignalingAuthState.CHALLENGE_RECEIVED
-                logEvent("ws#${gen} <- auth_challenge")
+                logEvent("ws#${gen} <- auth_challenge${if (nonceId.isNotBlank()) " (nonce)" else ""}")
                 scope.launch {
-                    _events.emit(SignalingEvent.AuthChallenge(challengeB64))
+                    _events.emit(SignalingEvent.AuthChallenge(challengeB64, nonceId))
                     val signer = cachedSigner
                     if (signer == null) {
                         _authState.value = SignalingAuthState.FAILED
@@ -466,15 +498,21 @@ class RenderWebSocketSignalingClient(
                         val challengeBytes = CryptoEngine.decodeBase64(challengeB64)
                         val sigBytes = signer(challengeBytes)
                             ?: error("Ed25519 signing failed on device.")
-                        // Guard against sending auth proof on a superseded socket.
                         if (gen != activeGeneration.get()) return@launch
                         val sigB64 = CryptoEngine.encodeBase64(sigBytes)
-                        val proof = JSONObject()
-                            .put("type", "auth_proof")
-                            .put("signature", sigB64)
+                        val proof = if (nonceId.isNotBlank()) {
+                            JSONObject()
+                                .put("type", "authenticate")
+                                .put("nonceId", nonceId)
+                                .put("signature", sigB64)
+                        } else {
+                            JSONObject()
+                                .put("type", "auth_proof")
+                                .put("signature", sigB64)
+                        }
                         sendJson(proof, expectedGen = gen)
                         _authState.value = SignalingAuthState.SIGNED_AND_SENT
-                        logEvent("ws#${gen} -> auth_proof")
+                        logEvent("ws#${gen} -> ${if (nonceId.isNotBlank()) "authenticate(signed)" else "auth_proof"}")
                     }.onFailure { err ->
                         if (gen == activeGeneration.get()) {
                             _authState.value = SignalingAuthState.FAILED
@@ -486,7 +524,7 @@ class RenderWebSocketSignalingClient(
 
             "auth_ok" -> {
                 if (gen != activeGeneration.get()) return
-                val uid = obj.optString("userId", cachedUserId)
+                val uid = obj.optString("contactId", obj.optString("userId", cachedUserId))
                 val online = obj.optBoolean("online", true)
                 _authState.value = SignalingAuthState.AUTHENTICATED
                 _lastError.value = null
@@ -495,11 +533,169 @@ class RenderWebSocketSignalingClient(
                 scope.launch { _events.emit(SignalingEvent.AuthOk(uid, online)) }
             }
 
-            "lookup_result" -> {
-                val uid = obj.optString("userId", "")
+            "auth_error" -> {
+                if (gen != activeGeneration.get()) return
+                val msg = obj.optString("message", "Authentication failed")
+                val code = obj.optString("code", "auth_error")
+                _authState.value = SignalingAuthState.FAILED
+                _lastError.value = msg
+                logEvent("ws#${gen} <- auth_error ($code)")
+                scope.launch { _events.emit(SignalingEvent.ProtocolError(msg, code)) }
+            }
+
+            "heartbeat_ack" -> Unit
+
+            "ack" -> {
+                val action = obj.optString("action", "")
+                val dup = obj.optBoolean("duplicate", false)
+                scope.launch { _events.emit(SignalingEvent.EventAck(eventId, action, dup)) }
+            }
+
+            "lookup_result", "lookup_contact_result" -> {
+                val uid = obj.optString("contactId", obj.optString("userId", ""))
                 val online = obj.optBoolean("online", false)
+                val exists = obj.optBoolean("exists", true)
+                val pub = obj.optString("publicKey", "")
+                val fp = obj.optString("fingerprintHex", "")
+                val name = obj.optString("displayName", "")
                 if (uid.isNotBlank()) {
-                    scope.launch { _events.emit(SignalingEvent.LookupResult(uid, online)) }
+                    scope.launch {
+                        _events.emit(SignalingEvent.LookupResult(uid, online, exists, pub, fp, name))
+                    }
+                }
+            }
+
+            "contact_request" -> {
+                val from = obj.optString("fromContactId", obj.optString("from", ""))
+                if (from.isNotBlank()) {
+                    logEvent("ws#${gen} <- contact_request from=${from.takeLast(4)}")
+                    scope.launch {
+                        _events.emit(
+                            SignalingEvent.ContactRequestReceived(
+                                fromContactId = from,
+                                displayName = obj.optString("displayName", from),
+                                publicKeyBase64 = obj.optString("publicKey", ""),
+                                fingerprintHex = obj.optString("fingerprintHex", ""),
+                                version = obj.optLong("version", 1L)
+                            )
+                        )
+                    }
+                }
+            }
+
+            "contact_response" -> {
+                val peerId = obj.optString("peerContactId", obj.optString("from", ""))
+                if (peerId.isNotBlank()) {
+                    logEvent("ws#${gen} <- contact_response peer=${peerId.takeLast(4)} status=${obj.optString("status")}")
+                    scope.launch {
+                        _events.emit(
+                            SignalingEvent.ContactResponseReceived(
+                                peerContactId = peerId,
+                                status = obj.optString("status", "REJECTED"),
+                                publicKeyBase64 = obj.optString("publicKey", ""),
+                                fingerprintHex = obj.optString("fingerprintHex", ""),
+                                keyMismatch = obj.optBoolean("keyMismatch", false),
+                                version = obj.optLong("version", 1L)
+                            )
+                        )
+                    }
+                }
+            }
+
+            "sync_snapshot" -> {
+                val ver = obj.optLong("syncVersion", 0L)
+                val restored = obj.optInt("restoredCount", 0)
+                val conflicts = obj.optJSONArray("conflicts")?.length() ?: 0
+                val contactsJson = obj.optJSONArray("contacts")?.toString() ?: "[]"
+                val reqsJson = obj.optJSONArray("communicationRequests")?.toString() ?: "[]"
+                logEvent("ws#${gen} <- sync_snapshot v=$ver restored=$restored conflicts=$conflicts")
+                scope.launch {
+                    _events.emit(
+                        SignalingEvent.SyncSnapshotReceived(ver, restored, conflicts, contactsJson, reqsJson)
+                    )
+                }
+            }
+
+            "communication_request" -> {
+                val reqId = obj.optString("requestId", "")
+                val from = obj.optString("fromContactId", obj.optString("from", ""))
+                if (reqId.isNotBlank() && from.isNotBlank()) {
+                    logEvent("ws#${gen} <- communication_request type=${obj.optString("requestType")}")
+                    scope.launch {
+                        _events.emit(
+                            SignalingEvent.CommunicationRequestReceived(
+                                requestId = reqId,
+                                fromContactId = from,
+                                fromDisplayName = obj.optString("fromDisplayName", from),
+                                fromPublicKeyBase64 = obj.optString("fromPublicKey", ""),
+                                requestType = obj.optString("requestType", "audio"),
+                                expiresAt = obj.optLong("expiresAt", System.currentTimeMillis() + 60_000L),
+                                version = obj.optLong("version", 1L)
+                            )
+                        )
+                    }
+                }
+            }
+
+            "communication_response" -> {
+                val reqId = obj.optString("requestId", "")
+                if (reqId.isNotBlank()) {
+                    logEvent("ws#${gen} <- communication_response status=${obj.optString("status")}")
+                    scope.launch {
+                        _events.emit(
+                            SignalingEvent.CommunicationResponseReceived(
+                                requestId = reqId,
+                                peerContactId = obj.optString("peerContactId", ""),
+                                requestType = obj.optString("requestType", ""),
+                                status = obj.optString("status", "REJECTED"),
+                                sessionId = obj.optString("sessionId", "").ifBlank { null },
+                                version = obj.optLong("version", 1L)
+                            )
+                        )
+                    }
+                }
+            }
+
+            "signal" -> {
+                val from = obj.optString("fromContactId", obj.optString("from", ""))
+                val reqId = obj.optString("requestId", "")
+                val kind = obj.optString("kind", "").lowercase(Locale.US)
+                val payload = obj.optJSONObject("payload") ?: JSONObject()
+                when (kind) {
+                    "sdp_offer" -> {
+                        val sdp = payload.optString("sdp", "")
+                        if (sdp.isNotBlank()) {
+                            scope.launch { _events.emit(SignalingEvent.SdpOffer(from, reqId, sdp)) }
+                        }
+                    }
+                    "sdp_answer" -> {
+                        val sdp = payload.optString("sdp", "")
+                        if (sdp.isNotBlank()) {
+                            scope.launch { _events.emit(SignalingEvent.SdpAnswer(from, reqId, sdp)) }
+                        }
+                    }
+                    "ice_candidate" -> {
+                        val candidate = payload.optString("candidate", "")
+                        if (candidate.isNotBlank() && !candidate.contains(" typ relay ")) {
+                            scope.launch {
+                                _events.emit(
+                                    SignalingEvent.IceCandidateRelay(
+                                        fromUserId = from,
+                                        callId = reqId,
+                                        sdpMid = payload.optString("sdpMid", "0"),
+                                        sdpMLineIndex = payload.optInt("sdpMLineIndex", 0),
+                                        candidate = candidate
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    "hangup" -> scope.launch {
+                        _events.emit(SignalingEvent.CallControl(CallControlEvent.HANGUP, from, reqId))
+                    }
+                    "cancel" -> scope.launch {
+                        _events.emit(SignalingEvent.CallControl(CallControlEvent.CANCEL, from, reqId))
+                    }
                 }
             }
 
@@ -579,13 +775,14 @@ class RenderWebSocketSignalingClient(
             }
 
             "error" -> {
+                val code = obj.optString("code", "")
                 val message = obj.optString("message", obj.optString("error", "Signaling error"))
                 _lastError.value = message
-                logEvent("ws#${gen} <- error: ${message.take(60)}")
-                if (_authState.value != SignalingAuthState.AUTHENTICATED) {
+                logEvent("ws#${gen} <- error ($code): ${message.take(60)}")
+                if (code != "unknown_event" && _authState.value != SignalingAuthState.AUTHENTICATED) {
                     _authState.value = SignalingAuthState.FAILED
                 }
-                scope.launch { _events.emit(SignalingEvent.ProtocolError(message)) }
+                scope.launch { _events.emit(SignalingEvent.ProtocolError(message, code)) }
             }
 
             else -> Unit
@@ -706,6 +903,103 @@ class RenderWebSocketSignalingClient(
         }
     }
 
+    override suspend fun sendRawJson(rawJson: String): Boolean {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
+        return sendJson(obj)
+    }
+
+    override suspend fun sendContactRequest(toContactId: String, displayName: String, eventId: String): Boolean {
+        val cleanTo = toContactId.filter { it.isDigit() }
+        if (cleanTo.length != 12) return false
+        val sent = sendJson(
+            JSONObject()
+                .put("type", "contact_request")
+                .put("eventId", eventId)
+                .put("toContactId", cleanTo)
+                .put("displayName", displayName.take(80))
+        )
+        logEvent(if (sent) "-> contact_request to=${cleanTo.takeLast(4)}" else "FAIL -> contact_request (queued)")
+        return sent
+    }
+
+    override suspend fun sendContactResponse(peerContactId: String, accept: Boolean, eventId: String): Boolean {
+        val cleanTo = peerContactId.filter { it.isDigit() }
+        if (cleanTo.length != 12) return false
+        val sent = sendJson(
+            JSONObject()
+                .put("type", "contact_response")
+                .put("eventId", eventId)
+                .put("peerContactId", cleanTo)
+                .put("accept", accept)
+        )
+        logEvent(if (sent) "-> contact_response peer=${cleanTo.takeLast(4)} accept=$accept" else "FAIL -> contact_response (queued)")
+        return sent
+    }
+
+    override suspend fun sendSyncRequest(lastSyncVersion: Long, localContacts: JSONArray, eventId: String): Boolean {
+        val sent = sendJson(
+            JSONObject()
+                .put("type", "sync_request")
+                .put("eventId", eventId)
+                .put("lastSyncVersion", lastSyncVersion)
+                .put("localContacts", localContacts)
+        )
+        logEvent(if (sent) "-> sync_request from v=$lastSyncVersion (${localContacts.length()} local)" else "FAIL -> sync_request")
+        return sent
+    }
+
+    override suspend fun sendCommunicationRequest(
+        requestId: String,
+        toContactId: String,
+        requestType: String,
+        eventId: String
+    ): Boolean {
+        val cleanTo = toContactId.filter { it.isDigit() }
+        if (cleanTo.length != 12) return false
+        val sent = sendJson(
+            JSONObject()
+                .put("type", "communication_request")
+                .put("eventId", eventId)
+                .put("requestId", requestId)
+                .put("toContactId", cleanTo)
+                .put("requestType", requestType)
+        )
+        logEvent(if (sent) "-> communication_request ($requestType) to=${cleanTo.takeLast(4)}" else "FAIL -> communication_request")
+        return sent
+    }
+
+    override suspend fun sendCommunicationResponse(requestId: String, accept: Boolean, eventId: String): Boolean {
+        val sent = sendJson(
+            JSONObject()
+                .put("type", "communication_response")
+                .put("eventId", eventId)
+                .put("requestId", requestId)
+                .put("accept", accept)
+        )
+        logEvent(if (sent) "-> communication_response id=$requestId accept=$accept" else "FAIL -> communication_response")
+        return sent
+    }
+
+    override suspend fun sendSignalEnvelope(
+        requestId: String,
+        toContactId: String,
+        kind: String,
+        payload: JSONObject,
+        eventId: String
+    ): Boolean {
+        val cleanTo = toContactId.filter { it.isDigit() }
+        if (cleanTo.length != 12) return false
+        return sendJson(
+            JSONObject()
+                .put("type", "signal")
+                .put("eventId", eventId)
+                .put("requestId", requestId)
+                .put("toContactId", cleanTo)
+                .put("kind", kind)
+                .put("payload", payload)
+        )
+    }
+
     private fun sendJson(payload: JSONObject, expectedGen: Long? = null): Boolean {
         val ws = synchronized(socketLock) {
             if (expectedGen != null && expectedGen != activeGeneration.get()) return false
@@ -727,7 +1021,7 @@ class RenderWebSocketSignalingClient(
                             _authState.value == SignalingAuthState.AUTHENTICATED
                     }
                     if (!stillValid) break
-                    sendJson(JSONObject().put("type", "presence"), expectedGen = gen)
+                    sendJson(JSONObject().put("type", "heartbeat"), expectedGen = gen)
                 }
             }
         }

@@ -52,6 +52,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -75,6 +76,7 @@ import com.example.core.FormatUtils
 import com.example.domain.CallDirection
 import com.example.domain.CallMediaType
 import com.example.domain.CallRecord
+import com.example.domain.CommunicationRequestItem
 import com.example.presentation.ActiveCallUiState
 import com.example.ui.theme.LocalSemanticColors
 import com.example.ui.theme.TabularMonoStyle
@@ -178,6 +180,86 @@ private fun CallHistoryRow(record: CallRecord, onDelete: () -> Unit) {
                 contentDescription = stringResource(R.string.action_delete),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+fun CommunicationRequestOverlay(
+    request: CommunicationRequestItem,
+    onAccept: () -> Unit,
+    onReject: () -> Unit
+) {
+    BackHandler(onBack = onReject)
+    val label = request.type.wireName.replace('_', ' ').replaceFirstChar { it.uppercase() }
+    val remainingSec = ((request.expiresAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC0D1716))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = "$label Permission Request",
+                    style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "${request.peerDisplayName} (${FormatUtils.formatContactId(request.peerContactId)}) is requesting permission to start a direct P2P $label session.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "No microphone, camera, chat, or media transfer starts until you accept. Expires in ${remainingSec}s.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onReject,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("comm_request_reject_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Reject", color = MaterialTheme.colorScheme.error)
+                    }
+                    Button(
+                        onClick = onAccept,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("comm_request_accept_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Accept")
+                    }
+                }
+            }
         }
     }
 }

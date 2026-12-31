@@ -28,7 +28,11 @@ data class ContactEntity(
     val encryptedPrivateNote: String,
     val isVerified: Boolean,
     val lastSeenAt: Long,
-    val createdAt: Long
+    val createdAt: Long,
+    val relationshipStatus: String = "ACCEPTED",
+    val keyMismatchWarning: Boolean = false,
+    val version: Long = 1L,
+    val updatedAt: Long = 0L
 )
 
 @Entity(
@@ -82,4 +86,61 @@ data class FileTransferEntity(
     val sha256Expected: String,
     val sha256Verified: Boolean,
     val updatedAt: Long
+)
+
+@Entity(
+    tableName = "contact_requests",
+    indices = [Index(value = ["peerContactId"])]
+)
+data class ContactRequestEntity(
+    @PrimaryKey val requestId: String,
+    val peerContactId: String,
+    val peerDisplayName: String,
+    val peerEd25519SpkiBase64: String,
+    val peerEd25519Hex: String,
+    val peerFingerprintHex: String,
+    val isIncoming: Boolean,
+    val status: String,
+    val version: Long,
+    val updatedAt: Long
+)
+
+@Entity(
+    tableName = "communication_requests",
+    indices = [Index(value = ["peerContactId", "status"])]
+)
+data class CommunicationRequestEntity(
+    @PrimaryKey val requestId: String,
+    val peerContactId: String,
+    val peerDisplayName: String,
+    val requestType: String,
+    val isIncoming: Boolean,
+    val status: String,
+    val expiresAt: Long,
+    val version: Long,
+    val updatedAt: Long
+)
+
+@Entity(
+    tableName = "sync_outbox",
+    indices = [Index(value = ["nextRetryAt"])]
+)
+data class PendingSyncEventEntity(
+    @PrimaryKey val eventId: String,
+    val eventType: String,
+    val payloadJson: String,
+    val retryCount: Int,
+    val createdAt: Long,
+    val nextRetryAt: Long
+)
+
+@Entity(tableName = "device_sync_state")
+data class DeviceSyncStateEntity(
+    @PrimaryKey val id: Int = 1,
+    val deviceId: String,
+    val lastSyncVersion: Long,
+    val lastSyncAt: Long,
+    val lastRecoveryState: String,
+    val restoredContactsCount: Int,
+    val keyConflictsCount: Int
 )

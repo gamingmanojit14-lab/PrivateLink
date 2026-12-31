@@ -12,18 +12,26 @@ import com.example.core.FormatUtils
 import com.example.core.FormatUtils.toHex
 import com.example.core.ThemeMode
 import com.example.core.UserPreferences
+import com.example.data.RemoteSyncContactRecord
 import com.example.domain.AccountProfile
 import com.example.domain.CallDirection
 import com.example.domain.CallMediaType
 import com.example.domain.CallRecord
 import com.example.domain.ChatMessage
+import com.example.domain.CommunicationRequestItem
+import com.example.domain.CommunicationRequestStatus
+import com.example.domain.CommunicationRequestType
+import com.example.domain.ContactRelationshipStatus
+import com.example.domain.ContactRequestItem
 import com.example.domain.ConversationSummary
 import com.example.domain.DeliveryStatus
 import com.example.domain.FileTransferItem
 import com.example.domain.MessageType
 import com.example.domain.PeerContact
+import com.example.domain.SyncRecoveryStatus
 import com.example.domain.TransferDirection
 import com.example.domain.TransferStatus
+import com.example.sync.SyncRecoveryWorker
 import com.example.security.CryptoEngine
 import com.example.security.DataChannelSessionCrypto
 import com.example.security.KeystoreCapabilities
@@ -48,9 +56,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import org.webrtc.SessionDescription
 import java.util.UUID
 
@@ -126,6 +137,21 @@ class PrivateLinkViewModel(
     val fileTransfers: StateFlow<List<FileTransferItem>> = repo.fileTransfers.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
+
+    val contactRequests: StateFlow<List<ContactRequestItem>> = repo.contactRequests.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
+    )
+
+    val communicationRequests: StateFlow<List<CommunicationRequestItem>> = repo.communicationRequests.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
+    )
+
+    val syncStatus: StateFlow<SyncRecoveryStatus> = repo.syncStatus.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), SyncRecoveryStatus()
+    )
+
+    private val _incomingCommRequest = MutableStateFlow<CommunicationRequestItem?>(null)
+    val incomingCommRequest: StateFlow<CommunicationRequestItem?> = _incomingCommRequest.asStateFlow()
 
     val conversations: StateFlow<List<ConversationSummary>> = combine(
         contacts,
@@ -348,6 +374,11 @@ class PrivateLinkViewModel(
                 when (event) {
                     is SignalingEvent.AuthChallenge -> Unit
 
+                    is SignalingEvent.RegisterOk -> {
+                        _onlinePresence.value = _onlinePresence.value + (event.contactId to true)
+                        webrtc.logDiagnosticEvent("Registered Contact ID ${event.contactId.takeLast(4)} (v${event.version})")
+                    }
+
                     is SignalingEvent.AuthOk -> {
                         _onlinePresence.value = _onlinePresence.value + (event.userId to event.online)
                         if (!hasShownInitialAuthNotice) {
@@ -355,10 +386,29 @@ class PrivateLinkViewModel(
                             _transientNotice.value = "Authenticated with signaling server (Ed25519)"
                         }
                         refreshAllContactsPresence()
+                        // Step 5-10 of self-recovery workflow: sync snapshot & flush queued outbox events
+                        triggerSyncAndRecovery(sendDirectly = true)
+                        flushPendingOutbox()
                     }
 
                     is SignalingEvent.LookupResult -> {
                         _onlinePresence.value = _onlinePresence.value + (event.userId to event.online)
+                        if (event.publicKeyBase64.isNotBlank()) {
+                            val edHex = PairPipelineKey.extractRawEd25519HexFromSpkiBase64(event.publicKeyBase64, event.userId)
+                            if (edHex != null && contacts.value.any { it.contactId == event.userId }) {
+                                viewModelScope.launch {
+                                    val trust = repo.upsertContactWithTrustCheck(
+                                        contactId = event.userId,
+                                        displayName = event.displayName.ifBlank { event.userId },
+                                        incomingEd25519Hex = edHex,
+                                        incomingFingerprintHex = event.fingerprintHex
+                                    )
+                                    if (trust.keyMismatchDetected) {
+                                        _transientNotice.value = "Security warning: ${event.userId.takeLast(4)} presented a different public key!"
+                                    }
+                                }
+                            }
+                        }
                         val active = _activeCall.value
                         val activePeer = when (active) {
                             is ActiveCallUiState.OutgoingOrActive -> active.peerContactId
@@ -367,6 +417,139 @@ class PrivateLinkViewModel(
                         }
                         if (activePeer == null || activePeer == event.userId) {
                             webrtc.updateRemotePresence("${event.userId.takeLast(4)}: ${if (event.online) "ONLINE" else "OFFLINE"}")
+                        }
+                    }
+
+                    is SignalingEvent.ContactRequestReceived -> {
+                        val edHex = PairPipelineKey.extractRawEd25519HexFromSpkiBase64(event.publicKeyBase64, event.fromContactId).orEmpty()
+                        val item = ContactRequestItem(
+                            requestId = "creq-${event.fromContactId}",
+                            peerContactId = event.fromContactId,
+                            peerDisplayName = event.displayName.ifBlank { FormatUtils.formatContactId(event.fromContactId) },
+                            peerEd25519SpkiBase64 = event.publicKeyBase64,
+                            peerEd25519Hex = edHex,
+                            peerFingerprintHex = event.fingerprintHex,
+                            isIncoming = true,
+                            status = ContactRelationshipStatus.PENDING_IN,
+                            version = event.version,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        viewModelScope.launch {
+                            repo.upsertContactRequest(item)
+                        }
+                        _transientNotice.value = "New contact request from ${item.peerDisplayName}"
+                    }
+
+                    is SignalingEvent.ContactResponseReceived -> {
+                        val relStatus = runCatching {
+                            ContactRelationshipStatus.valueOf(event.status.uppercase())
+                        }.getOrDefault(ContactRelationshipStatus.ACCEPTED)
+                        val edHex = PairPipelineKey.extractRawEd25519HexFromSpkiBase64(event.publicKeyBase64, event.peerContactId).orEmpty()
+                        viewModelScope.launch {
+                            if (relStatus == ContactRelationshipStatus.ACCEPTED || event.publicKeyBase64.isNotBlank()) {
+                                val trust = repo.upsertContactWithTrustCheck(
+                                    contactId = event.peerContactId,
+                                    displayName = FormatUtils.formatContactId(event.peerContactId),
+                                    incomingEd25519Hex = edHex,
+                                    incomingFingerprintHex = event.fingerprintHex,
+                                    status = relStatus,
+                                    version = event.version
+                                )
+                                if (trust.keyMismatchDetected || event.keyMismatch) {
+                                    _transientNotice.value = "Security warning: Public key mismatch for ${event.peerContactId.takeLast(4)}. Original trusted key preserved."
+                                } else if (relStatus == ContactRelationshipStatus.ACCEPTED) {
+                                    _transientNotice.value = "Contact request accepted by ${event.peerContactId.takeLast(4)}"
+                                }
+                            } else if (relStatus == ContactRelationshipStatus.REJECTED) {
+                                _transientNotice.value = "Contact request rejected by ${event.peerContactId.takeLast(4)}"
+                            }
+                            if (relStatus == ContactRelationshipStatus.ACCEPTED || relStatus == ContactRelationshipStatus.REJECTED) {
+                                repo.removeContactRequest(event.peerContactId)
+                            }
+                        }
+                    }
+
+                    is SignalingEvent.SyncSnapshotReceived -> {
+                        viewModelScope.launch {
+                            val deviceId = prefs.getOrCreateDeviceId()
+                            val remoteContacts = parseSyncContactsJson(event.contactsJson)
+                            val conflicts = repo.applySyncSnapshot(
+                                deviceId = deviceId,
+                                syncVersion = event.syncVersion,
+                                restoredOnServerCount = event.restoredCount,
+                                serverConflictsCount = event.conflictsCount,
+                                remoteContacts = remoteContacts
+                            )
+                            prefs.updateSyncCheckpoint(event.syncVersion, System.currentTimeMillis())
+                            parseAndStoreSyncCommRequests(event.communicationRequestsJson)
+                            if (conflicts > 0) {
+                                _transientNotice.value = "Sync complete with $conflicts key conflict warning(s). Trusted keys kept."
+                            } else if (event.restoredCount > 0) {
+                                _transientNotice.value = "Recovery complete: restored ${event.restoredCount} record(s) to server."
+                            }
+                        }
+                    }
+
+                    is SignalingEvent.CommunicationRequestReceived -> {
+                        val now = System.currentTimeMillis()
+                        if (event.expiresAt <= now) {
+                            webrtc.logDiagnosticEvent("Dropped expired communication_request id=${event.requestId}")
+                            return@collect
+                        }
+                        val reqType = CommunicationRequestType.fromWireName(event.requestType)
+                        val knownName = contacts.value.firstOrNull { it.contactId == event.fromContactId }?.displayName
+                            ?: event.fromDisplayName.ifBlank { FormatUtils.formatContactId(event.fromContactId) }
+                        val item = CommunicationRequestItem(
+                            requestId = event.requestId,
+                            peerContactId = event.fromContactId,
+                            peerDisplayName = knownName,
+                            type = reqType,
+                            isIncoming = true,
+                            status = CommunicationRequestStatus.PENDING,
+                            expiresAt = event.expiresAt,
+                            version = event.version,
+                            updatedAt = now
+                        )
+                        viewModelScope.launch {
+                            repo.upsertCommunicationRequest(item)
+                        }
+                        // Strict permission gate: DO NOT activate mic, camera, chat, or WebRTC yet!
+                        _incomingCommRequest.value = item
+                        _transientNotice.value = "Incoming ${reqType.wireName} permission request from $knownName"
+                    }
+
+                    is SignalingEvent.CommunicationResponseReceived -> {
+                        val status = runCatching {
+                            CommunicationRequestStatus.valueOf(event.status.uppercase())
+                        }.getOrDefault(CommunicationRequestStatus.REJECTED)
+                        viewModelScope.launch {
+                            repo.updateCommunicationRequestStatus(event.requestId, status)
+                            if (_incomingCommRequest.value?.requestId == event.requestId &&
+                                status != CommunicationRequestStatus.PENDING
+                            ) {
+                                _incomingCommRequest.value = null
+                            }
+                            when (status) {
+                                CommunicationRequestStatus.ACCEPTED -> {
+                                    _transientNotice.value = "Peer accepted ${event.requestType} request."
+                                    val contact = contacts.value.firstOrNull { it.contactId == event.peerContactId }
+                                    if (contact != null && (event.requestType == "audio" || event.requestType == "video")) {
+                                        val media = if (event.requestType == "video") CallMediaType.VIDEO else CallMediaType.AUDIO
+                                        startCall(contact, media)
+                                    }
+                                }
+                                CommunicationRequestStatus.REJECTED ->
+                                    _transientNotice.value = "Peer rejected your ${event.requestType} request."
+                                CommunicationRequestStatus.EXPIRED ->
+                                    _transientNotice.value = "Communication request expired."
+                                else -> Unit
+                            }
+                        }
+                    }
+
+                    is SignalingEvent.EventAck -> {
+                        viewModelScope.launch {
+                            repo.removeOutboxEvent(event.eventId)
                         }
                     }
 
@@ -406,22 +589,24 @@ class PrivateLinkViewModel(
                                 val existingContact = contacts.value.firstOrNull { it.contactId == event.fromUserId }
                                 val name = existingContact?.displayName
                                     ?: FormatUtils.formatContactId(event.fromUserId)
-                                // Auto-sync verified caller Ed25519 public key into local contact so both devices
-                                // show the matching key-bound pipeline code (PK-XXXX-XXXX).
-                                val syncedEdHex = event.callerPublicKeyBase64?.let { b64 ->
-                                    PairPipelineKey.extractRawEd25519HexFromSpkiBase64(b64, event.fromUserId)
-                                }
-                                if (existingContact != null && syncedEdHex != null && existingContact.ed25519PublicHex != syncedEdHex) {
+                                // Pin/verify caller Ed25519 public key — NEVER silently overwrite an existing trusted key!
+                                val syncedEdHex = PairPipelineKey.extractRawEd25519HexFromSpkiBase64(
+                                    event.callerPublicKeyBase64,
+                                    event.fromUserId
+                                )
+                                if (existingContact != null && syncedEdHex != null) {
                                     viewModelScope.launch {
-                                        val rawBytes = syncedEdHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                                        val fp = CryptoEngine.identityFingerprintHex(existingContact.contactId, rawBytes)
-                                        repo.upsertContact(
-                                            existingContact.copy(
-                                                ed25519PublicHex = syncedEdHex,
-                                                fingerprintHex = fp
-                                            )
+                                        val trust = repo.upsertContactWithTrustCheck(
+                                            contactId = existingContact.contactId,
+                                            displayName = existingContact.displayName,
+                                            incomingEd25519Hex = syncedEdHex
                                         )
-                                        webrtc.logDiagnosticEvent("Synced verified Ed25519 key for peer ${existingContact.contactId.takeLast(4)}")
+                                        if (trust.keyMismatchDetected) {
+                                            _transientNotice.value = "Security warning: Caller ${existingContact.displayName} presented a different key!"
+                                            webrtc.logDiagnosticEvent("KEY MISMATCH preserved trusted key for ${existingContact.contactId.takeLast(4)}")
+                                        } else {
+                                            webrtc.logDiagnosticEvent("Verified Ed25519 key for peer ${existingContact.contactId.takeLast(4)}")
+                                        }
                                     }
                                 }
                                 val media = if (event.mode.equals("video", ignoreCase = true)) {
@@ -533,8 +718,10 @@ class PrivateLinkViewModel(
                     }
 
                     is SignalingEvent.ProtocolError -> {
-                        webrtc.logDiagnosticEvent("Signaling error: ${event.reason}")
-                        _transientNotice.value = "Signaling: ${event.reason}"
+                        webrtc.logDiagnosticEvent("Signaling error (${event.code}): ${event.reason}")
+                        if (event.code != "unknown_event") {
+                            _transientNotice.value = "Signaling: ${event.reason}"
+                        }
                     }
                 }
             }
@@ -688,6 +875,273 @@ class PrivateLinkViewModel(
     fun onAppForegroundChanged(inForeground: Boolean) {
         viewModelScope.launch {
             signaling.setForeground(inForeground)
+            if (inForeground && signaling.authState.value != SignalingAuthState.AUTHENTICATED) {
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+            }
+        }
+    }
+
+    fun triggerSyncAndRecovery(sendDirectly: Boolean = false) {
+        viewModelScope.launch {
+            val deviceId = prefs.getOrCreateDeviceId()
+            val prefsNow = preferences.first()
+            if (!sendDirectly && signaling.authState.value != SignalingAuthState.AUTHENTICATED) {
+                repo.updateSyncState(deviceId = deviceId, lastRecoveryState = "SCHEDULED_WORKMANAGER")
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+                _transientNotice.value = "Sync queued. Reconnecting to signaling server…"
+                connectSignaling()
+                return@launch
+            }
+            repo.updateSyncState(deviceId = deviceId, lastRecoveryState = "SYNCING")
+            val localContacts = repo.getContactsSnapshot()
+            val arr = JSONArray()
+            localContacts.forEach { c ->
+                val spkiB64 = runCatching {
+                    if (c.ed25519PublicHex.length == 64) {
+                        val raw = c.ed25519PublicHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                        CryptoEngine.ed25519PublicKeyToSpkiBase64(raw)
+                    } else ""
+                }.getOrDefault("")
+                arr.put(
+                    JSONObject()
+                        .put("contactId", c.contactId)
+                        .put("displayName", c.displayName)
+                        .put("ed25519SpkiBase64", spkiB64)
+                        .put("fingerprintHex", c.fingerprintHex)
+                        .put("status", c.relationshipStatus.name)
+                )
+            }
+            val eventId = "sync-${UUID.randomUUID()}"
+            val sent = signaling.sendSyncRequest(prefsNow.lastSyncVersion, arr, eventId)
+            if (!sent) {
+                repo.updateSyncState(deviceId = deviceId, lastRecoveryState = "OFFLINE_PRESERVED_LOCAL")
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+            }
+        }
+    }
+
+    private fun flushPendingOutbox() {
+        viewModelScope.launch {
+            val due = repo.getDueOutboxEvents()
+            due.forEach { item ->
+                val sent = signaling.sendRawJson(item.payloadJson)
+                if (!sent) {
+                    repo.markOutboxRetry(item)
+                }
+            }
+        }
+    }
+
+    fun sendContactRequest(targetContactId: String, displayName: String) {
+        viewModelScope.launch {
+            val cleanId = targetContactId.filter { it.isDigit() }
+            if (cleanId.length != 12) {
+                _transientNotice.value = "Contact ID must be exactly 12 digits."
+                return@launch
+            }
+            val eventId = "creq-${UUID.randomUUID()}"
+            val req = ContactRequestItem(
+                requestId = eventId,
+                peerContactId = cleanId,
+                peerDisplayName = displayName.ifBlank { FormatUtils.formatContactId(cleanId) },
+                peerEd25519SpkiBase64 = "",
+                peerEd25519Hex = "",
+                peerFingerprintHex = "",
+                isIncoming = false,
+                status = ContactRelationshipStatus.PENDING_OUT
+            )
+            repo.upsertContactRequest(req)
+            val sent = signaling.sendContactRequest(cleanId, displayName, eventId)
+            if (!sent) {
+                val payload = JSONObject()
+                    .put("type", "contact_request")
+                    .put("eventId", eventId)
+                    .put("toContactId", cleanId)
+                    .put("displayName", displayName)
+                    .toString()
+                repo.enqueueOutboxEvent(eventId, "contact_request", payload)
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+                _transientNotice.value = "Contact request queued for delivery when online."
+            } else {
+                _transientNotice.value = "Contact request sent to ${FormatUtils.formatContactId(cleanId)}"
+            }
+        }
+    }
+
+    fun respondContactRequest(peerContactId: String, accept: Boolean) {
+        viewModelScope.launch {
+            val req = contactRequests.value.firstOrNull { it.peerContactId == peerContactId }
+            val eventId = "cresp-${UUID.randomUUID()}"
+            if (accept && req != null) {
+                val trust = repo.upsertContactWithTrustCheck(
+                    contactId = req.peerContactId,
+                    displayName = req.peerDisplayName,
+                    incomingEd25519Hex = req.peerEd25519Hex,
+                    incomingFingerprintHex = req.peerFingerprintHex,
+                    status = ContactRelationshipStatus.ACCEPTED,
+                    version = req.version
+                )
+                if (trust.keyMismatchDetected) {
+                    _transientNotice.value = "Key mismatch detected! Original trusted key preserved."
+                }
+            }
+            val sent = signaling.sendContactResponse(peerContactId, accept, eventId)
+            if (!sent) {
+                val payload = JSONObject()
+                    .put("type", "contact_response")
+                    .put("eventId", eventId)
+                    .put("peerContactId", peerContactId)
+                    .put("accept", accept)
+                    .toString()
+                repo.enqueueOutboxEvent(eventId, "contact_response", payload)
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+            }
+            repo.removeContactRequest(peerContactId)
+            _transientNotice.value = if (accept) "Contact request accepted." else "Contact request rejected."
+        }
+    }
+
+    fun sendCommunicationRequest(contact: PeerContact, type: CommunicationRequestType) {
+        viewModelScope.launch {
+            val requestId = "comm-${UUID.randomUUID()}"
+            val eventId = "ev-$requestId"
+            val expiresAt = System.currentTimeMillis() + 60_000L
+            val item = CommunicationRequestItem(
+                requestId = requestId,
+                peerContactId = contact.contactId,
+                peerDisplayName = contact.displayName,
+                type = type,
+                isIncoming = false,
+                status = CommunicationRequestStatus.PENDING,
+                expiresAt = expiresAt
+            )
+            repo.upsertCommunicationRequest(item)
+            val sent = signaling.sendCommunicationRequest(requestId, contact.contactId, type.wireName, eventId)
+            if (!sent) {
+                val payload = JSONObject()
+                    .put("type", "communication_request")
+                    .put("eventId", eventId)
+                    .put("requestId", requestId)
+                    .put("toContactId", contact.contactId)
+                    .put("requestType", type.wireName)
+                    .toString()
+                repo.enqueueOutboxEvent(eventId, "communication_request", payload)
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+                _transientNotice.value = "Permission request queued (waiting for server)."
+            } else {
+                _transientNotice.value = "Sent ${type.wireName} permission request to ${contact.displayName}"
+            }
+        }
+    }
+
+    fun respondCommunicationRequest(requestId: String, accept: Boolean) {
+        viewModelScope.launch {
+            val item = _incomingCommRequest.value?.takeIf { it.requestId == requestId }
+                ?: repo.getCommunicationRequest(requestId)
+                ?: return@launch
+            if (accept && item.expiresAt <= System.currentTimeMillis()) {
+                repo.updateCommunicationRequestStatus(requestId, CommunicationRequestStatus.EXPIRED)
+                _incomingCommRequest.value = null
+                _transientNotice.value = "Request expired and cannot be accepted."
+                return@launch
+            }
+            val newStatus = if (accept) CommunicationRequestStatus.ACCEPTED else CommunicationRequestStatus.REJECTED
+            repo.updateCommunicationRequestStatus(requestId, newStatus)
+            if (_incomingCommRequest.value?.requestId == requestId) {
+                _incomingCommRequest.value = null
+            }
+            val eventId = "cresp-${UUID.randomUUID()}"
+            val sent = signaling.sendCommunicationResponse(requestId, accept, eventId)
+            if (!sent) {
+                val payload = JSONObject()
+                    .put("type", "communication_response")
+                    .put("eventId", eventId)
+                    .put("requestId", requestId)
+                    .put("accept", accept)
+                    .toString()
+                repo.enqueueOutboxEvent(eventId, "communication_response", payload)
+                SyncRecoveryWorker.enqueueImmediate(container.appContext)
+            }
+            _transientNotice.value = if (accept) {
+                "Accepted ${item.type.wireName} permission from ${item.peerDisplayName}"
+            } else {
+                "Rejected ${item.type.wireName} permission from ${item.peerDisplayName}"
+            }
+        }
+    }
+
+    fun dismissKeyMismatchWarning(contact: PeerContact) {
+        viewModelScope.launch {
+            repo.upsertContact(contact.copy(keyMismatchWarning = false, isVerified = true))
+            _transientNotice.value = "Verified and cleared warning for ${contact.displayName}."
+        }
+    }
+
+    private fun parseSyncContactsJson(json: String): List<RemoteSyncContactRecord> {
+        val out = mutableListOf<RemoteSyncContactRecord>()
+        runCatching {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("contactId").ifBlank { continue }
+                val spki = obj.optString("ed25519SpkiBase64")
+                val edHex = if (spki.isNotBlank()) {
+                    PairPipelineKey.extractRawEd25519HexFromSpkiBase64(spki, id).orEmpty()
+                } else {
+                    obj.optString("ed25519Hex")
+                }
+                val status = runCatching {
+                    ContactRelationshipStatus.valueOf(obj.optString("status", "ACCEPTED").uppercase())
+                }.getOrDefault(ContactRelationshipStatus.ACCEPTED)
+                out.add(
+                    RemoteSyncContactRecord(
+                        contactId = id,
+                        displayName = obj.optString("displayName", id),
+                        ed25519Hex = edHex,
+                        x25519PublicHex = obj.optString("x25519PublicHex"),
+                        fingerprintHex = obj.optString("fingerprintHex"),
+                        status = status,
+                        keyMismatch = obj.optBoolean("keyMismatch", false),
+                        version = obj.optLong("version", 1L),
+                        updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private suspend fun parseAndStoreSyncCommRequests(json: String) {
+        runCatching {
+            val myId = activeAccount.value?.contactId.orEmpty()
+            val arr = JSONArray(json)
+            val now = System.currentTimeMillis()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val reqId = obj.optString("requestId").ifBlank { continue }
+                val expiresAt = obj.optLong("expiresAt", 0L)
+                val status = runCatching {
+                    CommunicationRequestStatus.valueOf(obj.optString("status", "PENDING").uppercase())
+                }.getOrDefault(CommunicationRequestStatus.PENDING)
+                val fromId = obj.optString("fromContactId")
+                val toId = obj.optString("toContactId")
+                val isIncoming = toId == myId
+                val peerId = if (isIncoming) fromId else toId
+                val item = CommunicationRequestItem(
+                    requestId = reqId,
+                    peerContactId = peerId,
+                    peerDisplayName = FormatUtils.formatContactId(peerId),
+                    type = CommunicationRequestType.fromWireName(obj.optString("requestType")),
+                    isIncoming = isIncoming,
+                    status = if (status == CommunicationRequestStatus.PENDING && expiresAt <= now) {
+                        CommunicationRequestStatus.EXPIRED
+                    } else status,
+                    expiresAt = expiresAt,
+                    version = obj.optLong("version", 1L),
+                    updatedAt = obj.optLong("updatedAt", now)
+                )
+                repo.upsertCommunicationRequest(item)
+            }
         }
     }
 

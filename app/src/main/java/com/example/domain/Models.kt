@@ -7,6 +7,35 @@ enum class CallMediaType { AUDIO, VIDEO, SCREEN_SHARE }
 enum class TransferDirection { OUTGOING, INCOMING }
 enum class TransferStatus { PAUSED, ACTIVE, VERIFYING, COMPLETED, CANCELLED, FAILED }
 
+enum class ContactRelationshipStatus {
+    LOCAL_ONLY,
+    PENDING_OUT,
+    PENDING_IN,
+    ACCEPTED,
+    REJECTED,
+    BLOCKED
+}
+
+enum class CommunicationRequestType(val wireName: String) {
+    CHAT("chat"),
+    AUDIO("audio"),
+    VIDEO("video"),
+    MEDIA_TRANSFER("media_transfer");
+
+    companion object {
+        fun fromWireName(raw: String?): CommunicationRequestType =
+            entries.firstOrNull { it.wireName.equals(raw, ignoreCase = true) } ?: AUDIO
+    }
+}
+
+enum class CommunicationRequestStatus {
+    PENDING,
+    ACCEPTED,
+    REJECTED,
+    EXPIRED,
+    ENDED
+}
+
 data class AccountProfile(
     val contactId: String,
     val displayName: String,
@@ -26,7 +55,46 @@ data class PeerContact(
     val isVerified: Boolean,
     val isOnline: Boolean = false,
     val lastSeenAt: Long = 0L,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val relationshipStatus: ContactRelationshipStatus = ContactRelationshipStatus.ACCEPTED,
+    val keyMismatchWarning: Boolean = false,
+    val version: Long = 1L,
+    val updatedAt: Long = createdAt
+)
+
+data class ContactRequestItem(
+    val requestId: String,
+    val peerContactId: String,
+    val peerDisplayName: String,
+    val peerEd25519SpkiBase64: String,
+    val peerEd25519Hex: String,
+    val peerFingerprintHex: String,
+    val isIncoming: Boolean,
+    val status: ContactRelationshipStatus,
+    val version: Long = 1L,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class CommunicationRequestItem(
+    val requestId: String,
+    val peerContactId: String,
+    val peerDisplayName: String,
+    val type: CommunicationRequestType,
+    val isIncoming: Boolean,
+    val status: CommunicationRequestStatus,
+    val expiresAt: Long,
+    val version: Long = 1L,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class SyncRecoveryStatus(
+    val deviceId: String = "",
+    val lastSyncVersion: Long = 0L,
+    val lastSyncAtMillis: Long = 0L,
+    val lastRecoveryState: String = "IDLE",
+    val restoredContactsCount: Int = 0,
+    val pendingOutboxCount: Int = 0,
+    val keyConflictsCount: Int = 0
 )
 
 data class ChatMessage(

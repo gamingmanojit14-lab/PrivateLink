@@ -23,7 +23,7 @@ data class KeystoreCapabilities(
  * Hardware-backed Android Keystore wrapper providing AES-256-GCM master encryption
  * for local private key blobs and sensitive Room database fields.
  */
-class AndroidKeystoreVault(private val context: Context) {
+open class AndroidKeystoreVault(private val context: Context) {
 
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -111,12 +111,12 @@ class AndroidKeystoreVault(private val context: Context) {
         return cipher.doFinal(ciphertext)
     }
 
-    fun encryptString(value: String, aad: String = "room_field"): String {
+    open fun encryptString(value: String, aad: String = "room_field"): String {
         val encrypted = encrypt(value.toByteArray(Charsets.UTF_8), aad.toByteArray(Charsets.UTF_8))
         return "enc:v1:" + Base64.encodeToString(encrypted, Base64.NO_WRAP)
     }
 
-    fun decryptString(encoded: String, aad: String = "room_field"): String {
+    open fun decryptString(encoded: String, aad: String = "room_field"): String {
         if (!encoded.startsWith("enc:v1:")) return encoded
         val raw = Base64.decode(encoded.removePrefix("enc:v1:"), Base64.NO_WRAP)
         return String(decrypt(raw, aad.toByteArray(Charsets.UTF_8)), Charsets.UTF_8)

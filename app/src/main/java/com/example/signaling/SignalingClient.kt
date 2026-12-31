@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class SignalingConfig(
     val serverUrl: String = SignalingEndpoints.RENDER_WS_URL,
@@ -59,10 +61,50 @@ enum class CallControlEvent(val wireName: String) {
 }
 
 sealed class SignalingEvent {
-    data class AuthChallenge(val challengeBase64: String) : SignalingEvent()
+    data class AuthChallenge(val challengeBase64: String, val nonceId: String = "") : SignalingEvent()
     data class AuthOk(val userId: String, val online: Boolean) : SignalingEvent()
-    data class LookupResult(val userId: String, val online: Boolean) : SignalingEvent()
+    data class RegisterOk(val contactId: String, val fingerprintHex: String, val version: Long, val created: Boolean) : SignalingEvent()
+    data class LookupResult(val userId: String, val online: Boolean, val exists: Boolean = true, val publicKeyBase64: String = "", val fingerprintHex: String = "", val displayName: String = "") : SignalingEvent()
     data class PresenceUpdate(val userId: String, val online: Boolean) : SignalingEvent()
+    data class ContactRequestReceived(
+        val fromContactId: String,
+        val displayName: String,
+        val publicKeyBase64: String,
+        val fingerprintHex: String,
+        val version: Long
+    ) : SignalingEvent()
+    data class ContactResponseReceived(
+        val peerContactId: String,
+        val status: String,
+        val publicKeyBase64: String,
+        val fingerprintHex: String,
+        val keyMismatch: Boolean,
+        val version: Long
+    ) : SignalingEvent()
+    data class SyncSnapshotReceived(
+        val syncVersion: Long,
+        val restoredCount: Int,
+        val conflictsCount: Int,
+        val contactsJson: String,
+        val communicationRequestsJson: String
+    ) : SignalingEvent()
+    data class CommunicationRequestReceived(
+        val requestId: String,
+        val fromContactId: String,
+        val fromDisplayName: String,
+        val fromPublicKeyBase64: String,
+        val requestType: String,
+        val expiresAt: Long,
+        val version: Long
+    ) : SignalingEvent()
+    data class CommunicationResponseReceived(
+        val requestId: String,
+        val peerContactId: String,
+        val requestType: String,
+        val status: String,
+        val sessionId: String?,
+        val version: Long
+    ) : SignalingEvent()
     data class IncomingCall(
         val callId: String,
         val fromUserId: String,
@@ -93,7 +135,8 @@ sealed class SignalingEvent {
         val sdpMLineIndex: Int,
         val candidate: String
     ) : SignalingEvent()
-    data class ProtocolError(val reason: String) : SignalingEvent()
+    data class EventAck(val eventId: String, val action: String, val duplicate: Boolean) : SignalingEvent()
+    data class ProtocolError(val reason: String, val code: String = "") : SignalingEvent()
 }
 
 data class HealthCheckResult(
@@ -105,9 +148,11 @@ data class HealthCheckResult(
 )
 
 /**
- * Abstract, testable signaling contract strictly matching the Render Signaling Server protocol.
- * Strictly permits: Ed25519 auth, lookup, presence, call signaling, SDP & ICE relay.
- * Strictly prohibits: media relay, chat message relay, file relay, or cloud storage.
+ * Signaling contract supporting BOTH the v2 PostgreSQL self-recovering `/ws` protocol
+ * (`register`, `authenticate`, `heartbeat`, `lookup_contact`, `contact_request`, `contact_response`,
+ * `sync_request`, `sync_snapshot`, `communication_request`, `communication_response`, `signal`)
+ * AND full backward compatibility with legacy signaling events.
+ * Strictly prohibits: media relay, chat message relay, or file relay through the server.
  */
 interface SignalingClient {
     val config: StateFlow<SignalingConfig>
@@ -136,11 +181,32 @@ interface SignalingClient {
         sdpMLineIndex: Int,
         candidate: String
     )
+
+    // v2 PostgreSQL Self-Recovering Protocol methods (with safe defaults for test doubles)
+    suspend fun sendRawJson(rawJson: String): Boolean = false
+    suspend fun sendContactRequest(toContactId: String, displayName: String, eventId: String): Boolean = false
+    suspend fun sendContactResponse(peerContactId: String, accept: Boolean, eventId: String): Boolean = false
+    suspend fun sendSyncRequest(lastSyncVersion: Long, localContacts: JSONArray, eventId: String): Boolean = false
+    suspend fun sendCommunicationRequest(
+        requestId: String,
+        toContactId: String,
+        requestType: String,
+        eventId: String
+    ): Boolean = false
+    suspend fun sendCommunicationResponse(
+        requestId: String,
+        accept: Boolean,
+        eventId: String
+    ): Boolean = false
+    suspend fun sendSignalEnvelope(
+        requestId: String,
+        toContactId: String,
+        kind: String,
+        payload: JSONObject,
+        eventId: String
+    ): Boolean = false
 }
 
-/**
- * Fallback no-op client used when signaling endpoint is empty/unconfigured (e.g. unit tests).
- */
 class UnconfiguredSignalingClient : SignalingClient {
     private val _config = MutableStateFlow(SignalingConfig(serverUrl = "", healthUrl = ""))
     override val config: StateFlow<SignalingConfig> = _config.asStateFlow()

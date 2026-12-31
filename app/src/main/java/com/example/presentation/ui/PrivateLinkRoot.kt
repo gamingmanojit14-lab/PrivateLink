@@ -113,6 +113,9 @@ fun PrivateLinkRoot(
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val localVideoTrack by viewModel.localVideoTrack.collectAsStateWithLifecycle()
     val remoteVideoTrack by viewModel.remoteVideoTrack.collectAsStateWithLifecycle()
+    val contactRequests by viewModel.contactRequests.collectAsStateWithLifecycle()
+    val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val incomingCommRequest by viewModel.incomingCommRequest.collectAsStateWithLifecycle()
     val notice by viewModel.transientNotice.collectAsStateWithLifecycle()
 
     val isDark = when (prefs.themeMode) {
@@ -195,7 +198,14 @@ fun PrivateLinkRoot(
                 var showQrDialog by remember { mutableStateOf(false) }
 
                 val callState = activeCall
-                if (callState is ActiveCallUiState.Incoming) {
+                val commReq = incomingCommRequest
+                if (commReq != null && callState is ActiveCallUiState.Idle) {
+                    CommunicationRequestOverlay(
+                        request = commReq,
+                        onAccept = { viewModel.respondCommunicationRequest(commReq.requestId, accept = true) },
+                        onReject = { viewModel.respondCommunicationRequest(commReq.requestId, accept = false) }
+                    )
+                } else if (callState is ActiveCallUiState.Incoming) {
                     IncomingCallOverlay(
                         call = callState,
                         onAccept = {
@@ -272,7 +282,13 @@ fun PrivateLinkRoot(
                                     viewModel.deleteContact(liveContact.contactId)
                                     subScreen = SubScreen.None
                                 },
-                                onShowNotice = viewModel::showNotice
+                                onShowNotice = viewModel::showNotice,
+                                onSendContactRequest = {
+                                    viewModel.sendContactRequest(liveContact.contactId, liveContact.displayName)
+                                },
+                                onDismissKeyMismatchWarning = {
+                                    viewModel.dismissKeyMismatchWarning(liveContact)
+                                }
                             )
                         }
 
@@ -358,8 +374,11 @@ fun PrivateLinkRoot(
                                                 MainTab.CONTACTS -> ContactsScreen(
                                                     localAccount = activeAcct,
                                                     contacts = contacts,
+                                                    contactRequests = contactRequests,
                                                     onOpenContact = { subScreen = SubScreen.ContactDetail(it) },
                                                     onSaveContact = viewModel::saveContact,
+                                                    onAcceptContactRequest = { viewModel.respondContactRequest(it, accept = true) },
+                                                    onRejectContactRequest = { viewModel.respondContactRequest(it, accept = false) },
                                                     onRefreshPresence = viewModel::refreshAllContactsPresence
                                                 )
 
@@ -380,7 +399,9 @@ fun PrivateLinkRoot(
                                                     onReconnectSignaling = viewModel::forceReconnectSignaling,
                                                     onIceRestart = viewModel::triggerIceRestart,
                                                     onSendTestPing = viewModel::sendDataChannelTestPing,
-                                                    onShowNotice = viewModel::showNotice
+                                                    onShowNotice = viewModel::showNotice,
+                                                    syncStatus = syncStatus,
+                                                    onSyncRecoverNow = { viewModel.triggerSyncAndRecovery(sendDirectly = false) }
                                                 )
 
                                                 MainTab.SETTINGS -> SettingsScreen(

@@ -26,6 +26,9 @@ interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY displayName ASC")
     fun observeAllContacts(): Flow<List<ContactEntity>>
 
+    @Query("SELECT * FROM contacts ORDER BY displayName ASC")
+    suspend fun getAllContactsSnapshot(): List<ContactEntity>
+
     @Query("SELECT * FROM contacts WHERE contactId = :id LIMIT 1")
     suspend fun getById(id: String): ContactEntity?
 
@@ -91,4 +94,73 @@ interface FileTransferDao {
 
     @Query("DELETE FROM file_transfers")
     suspend fun deleteAll()
+}
+
+@Dao
+interface ContactRequestDao {
+    @Query("SELECT * FROM contact_requests ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<ContactRequestEntity>>
+
+    @Query("SELECT * FROM contact_requests WHERE peerContactId = :peerId LIMIT 1")
+    suspend fun getByPeerId(peerId: String): ContactRequestEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(request: ContactRequestEntity)
+
+    @Query("DELETE FROM contact_requests WHERE peerContactId = :peerId")
+    suspend fun deleteForPeer(peerId: String)
+
+    @Query("DELETE FROM contact_requests")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface CommunicationRequestDao {
+    @Query("SELECT * FROM communication_requests ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<CommunicationRequestEntity>>
+
+    @Query("SELECT * FROM communication_requests WHERE requestId = :requestId LIMIT 1")
+    suspend fun getById(requestId: String): CommunicationRequestEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(request: CommunicationRequestEntity)
+
+    @Query("UPDATE communication_requests SET status = :status, updatedAt = :updatedAt WHERE requestId = :requestId")
+    suspend fun updateStatus(requestId: String, status: String, updatedAt: Long)
+
+    @Query("DELETE FROM communication_requests")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface PendingSyncEventDao {
+    @Query("SELECT * FROM sync_outbox ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<PendingSyncEventEntity>>
+
+    @Query("SELECT * FROM sync_outbox WHERE nextRetryAt <= :nowMillis ORDER BY createdAt ASC LIMIT 50")
+    suspend fun getDueEvents(nowMillis: Long): List<PendingSyncEventEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(event: PendingSyncEventEntity)
+
+    @Query("DELETE FROM sync_outbox WHERE eventId = :eventId")
+    suspend fun deleteById(eventId: String)
+
+    @Query("DELETE FROM sync_outbox")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface DeviceSyncStateDao {
+    @Query("SELECT * FROM device_sync_state WHERE id = 1 LIMIT 1")
+    fun observeState(): Flow<DeviceSyncStateEntity?>
+
+    @Query("SELECT * FROM device_sync_state WHERE id = 1 LIMIT 1")
+    suspend fun getState(): DeviceSyncStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: DeviceSyncStateEntity)
+
+    @Query("DELETE FROM device_sync_state")
+    suspend fun clear()
 }
