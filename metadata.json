@@ -1,0 +1,6 @@
+{
+  "name": "PrivateLink",
+  "description": "Pure Peer-to-Peer encrypted communication over WebRTC with zero phone numbers, hardware-backed keys, and local-only storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

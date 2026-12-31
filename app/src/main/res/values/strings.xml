@@ -1,0 +1,185 @@
+<resources>
+    <string name="app_name">PrivateLink</string>
+    <string name="app_tagline">Pure peer-to-peer. No phone number. No relay.</string>
+
+    <!-- Navigation -->
+    <string name="nav_chats">Chats</string>
+    <string name="nav_calls">Calls</string>
+    <string name="nav_contacts">Contacts</string>
+    <string name="nav_status">Status</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Onboarding -->
+    <string name="onboard_title">PrivateLink</string>
+    <string name="onboard_subtitle">Direct WebRTC messaging, voice, video, and file transfer. Your keys stay on this device.</string>
+    <string name="onboard_create_account">Create new account</string>
+    <string name="onboard_secret_login">Sign in with secret key</string>
+    <string name="onboard_recover">Recover account</string>
+    <string name="onboard_qr_pair">Pair from primary device</string>
+    <string name="onboard_display_name">Display name (local only)</string>
+    <string name="onboard_generate_id">Generate 12-digit Contact ID</string>
+    <string name="onboard_your_id">Your Contact ID</string>
+    <string name="onboard_save_secrets_title">Back up your separated secrets</string>
+    <string name="onboard_save_secrets_body">Store these outside the app. The Account Auth Secret signs in; the Recovery Secret restores identity. Neither is ever sent to a server.</string>
+    <string name="onboard_auth_secret">Account Auth Secret</string>
+    <string name="onboard_recovery_secret">Recovery Secret</string>
+    <string name="onboard_ack_checkbox">I saved both secrets safely offline</string>
+    <string name="onboard_continue">Enter PrivateLink</string>
+    <string name="onboard_enter_contact_id">12-digit Contact ID</string>
+    <string name="onboard_enter_auth_secret">Account Auth Secret (hex/base64)</string>
+    <string name="onboard_enter_recovery_secret">Recovery Secret</string>
+    <string name="onboard_pair_token_label">One-time pairing token</string>
+    <string name="onboard_approve_pair">Approve pairing</string>
+    <string name="onboard_back">Back</string>
+    <string name="onboard_sign_in_submit">Verify &amp; unlock</string>
+    <string name="onboard_recover_submit">Restore local keys</string>
+    <string name="onboard_error_invalid_id">Enter a valid 12-digit Contact ID.</string>
+    <string name="onboard_error_invalid_secret">Enter a valid secret key (minimum 32 hex chars).</string>
+    <string name="onboard_error_name_required">Enter a display name.</string>
+    <string name="onboard_error_invalid_token">Pairing token is invalid, expired, or already used.</string>
+
+    <!-- Signaling Hard Gate Banner -->
+    <string name="signaling_unconfigured_title">Signaling server not configured</string>
+    <string name="signaling_unconfigured_body">Awaiting Render Signaling Server WebSocket URL. Local crypto, contacts, and room history work offline; online discovery and calls stay paused.</string>
+    <string name="signaling_configure_action">View status</string>
+    <string name="signaling_status_unconfigured">Awaiting URL</string>
+    <string name="signaling_status_disconnected">Disconnected</string>
+    <string name="signaling_status_connecting">Connecting</string>
+    <string name="signaling_status_connected">Connected</string>
+
+    <!-- Chats -->
+    <string name="chats_title">Chats</string>
+    <string name="chats_search_hint">Search messages or contacts</string>
+    <string name="chats_empty_title">No direct conversations yet</string>
+    <string name="chats_empty_body">Add a peer by their 12-digit Contact ID or scan their QR fingerprint to start an encrypted P2P chat.</string>
+    <string name="chats_new_chat">New chat</string>
+    <string name="chat_message_hint">Encrypted message</string>
+    <string name="chat_send">Send</string>
+    <string name="chat_attach_media">Attach photo or video</string>
+    <string name="chat_attach_file">Attach document</string>
+    <string name="chat_record_voice">Voice note</string>
+    <string name="chat_stop_voice">Stop recording</string>
+    <string name="chat_copy">Copy</string>
+    <string name="chat_delete">Delete</string>
+    <string name="chat_copied">Copied to clipboard</string>
+    <string name="chat_local_queued">Saved locally · awaiting direct P2P channel</string>
+    <string name="chat_p2p_only_note">Stored locally in encrypted Room DB. Zero cloud sync.</string>
+
+    <!-- Calls -->
+    <string name="calls_title">Calls</string>
+    <string name="calls_empty_title">No call history</string>
+    <string name="calls_empty_body">Direct STUN-only audio, video, and screen share calls will appear here.</string>
+    <string name="call_audio">Audio call</string>
+    <string name="call_video">Video call</string>
+    <string name="call_screen_share">Share screen</string>
+    <string name="call_mute">Mute</string>
+    <string name="call_unmute">Unmute</string>
+    <string name="call_speaker">Speaker</string>
+    <string name="call_bluetooth">Bluetooth</string>
+    <string name="call_switch_camera">Flip camera</string>
+    <string name="call_toggle_video">Camera</string>
+    <string name="call_pip">Minimize</string>
+    <string name="call_end">End call</string>
+    <string name="call_accept">Accept</string>
+    <string name="call_decline">Decline</string>
+    <string name="call_incoming_title">Incoming P2P call</string>
+    <string name="call_direct_dtls">DTLS-SRTP media encryption</string>
+    <string name="call_nat_notice">STUN only · fails if Symmetric NAT blocks direct UDP</string>
+    <string name="call_stats">Stats</string>
+    <string name="call_signaling_required">Signaling server URL required to ring remote peer</string>
+
+    <!-- Contacts -->
+    <string name="contacts_title">Contacts</string>
+    <string name="contacts_search_hint">Search name or 12-digit ID</string>
+    <string name="contacts_add">Add contact</string>
+    <string name="contacts_edit">Edit contact</string>
+    <string name="contacts_delete">Delete contact</string>
+    <string name="contacts_empty_title">No peers added</string>
+    <string name="contacts_empty_body">PrivateLink uses 12-digit Contact IDs instead of phone numbers. Add a trusted peer to verify keys and communicate directly.</string>
+    <string name="contact_verified">Fingerprint verified</string>
+    <string name="contact_unverified">Unverified key</string>
+    <string name="contact_mark_verified">Mark verified</string>
+    <string name="contact_fingerprint">SHA-256 identity fingerprint</string>
+    <string name="contact_notes">Private local note</string>
+    <string name="contact_save">Save contact</string>
+    <string name="contact_qr_verify">QR fingerprint</string>
+    <string name="contact_id_label">12-digit Contact ID</string>
+    <string name="contact_name_label">Alias / display name</string>
+    <string name="contact_pubkey_label">Public Ed25519 key (optional hex)</string>
+
+    <!-- File Transfer -->
+    <string name="transfer_title">P2P File Transfers</string>
+    <string name="transfer_send_file">Send file</string>
+    <string name="transfer_pause">Pause</string>
+    <string name="transfer_resume">Resume</string>
+    <string name="transfer_cancel">Cancel</string>
+    <string name="transfer_verified">SHA-256 verified</string>
+    <string name="transfer_empty">No active or recent P2P transfers.</string>
+    <string name="transfer_encrypted_chunk">AES-256-GCM chunked · bufferedAmount backpressure</string>
+
+    <!-- Status / Diagnostics / Security -->
+    <string name="status_title">Security &amp; Diagnostics</string>
+    <string name="status_my_identity">My Identity</string>
+    <string name="status_p2p_badge">Direct P2P Verified</string>
+    <string name="status_p2p_not_verified">No active P2P link</string>
+    <string name="status_diagnostics">Live connection diagnostics</string>
+    <string name="status_signaling_state">Signaling state</string>
+    <string name="status_auth_state">Auth state (Ed25519 challenge)</string>
+    <string name="status_peer_state">PeerConnectionState</string>
+    <string name="status_ice_gathering">IceGatheringState</string>
+    <string name="status_ice_connection">IceConnectionState</string>
+    <string name="status_data_channel">DataChannel.State</string>
+    <string name="status_candidate_pair">Selected candidate pair</string>
+    <string name="status_nat_mode">NAT traversal mode</string>
+    <string name="status_nat_stun_only">STUN only (Zero TURN relay)</string>
+    <string name="status_fcm_state">Terminated-app wakeup (FCM)</string>
+    <string name="status_fcm_unconfigured">Unconfigured (foreground service only)</string>
+    <string name="status_keystore_state">Key storage</string>
+    <string name="status_failure_reason">Last diagnostic message</string>
+    <string name="status_security_summary">Cryptographic posture</string>
+    <string name="status_transfers_cta">File transfers</string>
+    <string name="status_qr_cta">Show pairing QR</string>
+    <string name="status_ice_restart">Test ICE restart</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_lang_english">English</string>
+    <string name="settings_lang_bengali">বাংলা (Bengali)</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_theme_system">System</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_signaling_section">Signaling endpoint</string>
+    <string name="settings_signaling_url_label">Render WebSocket URL</string>
+    <string name="settings_signaling_url_empty">Not set — awaiting server URL</string>
+    <string name="settings_signaling_url_note">Protocol binding stays paused until the Render WebSocket URL and exact JSON message schema are provided.</string>
+    <string name="settings_security_section">Security &amp; keys</string>
+    <string name="settings_rotate_keys">Rotate ephemeral session keys</string>
+    <string name="settings_keys_rotated">Session keys rotated via HKDF-SHA-256</string>
+    <string name="settings_qr_pairing">Device QR pairing</string>
+    <string name="settings_clear_local_data">Lock &amp; sign out</string>
+    <string name="settings_about_section">Architecture</string>
+    <string name="settings_pure_p2p_desc">No cloud DB · No TURN relay · No phone number · Room encrypted at rest with Keystore AES-256-GCM</string>
+    <string name="settings_fcm_note">Terminated-app wakeups require an optional payload-free FCM wakeup ping. Without google-services.json FCM keys, incoming calls work only while the app/service is active.</string>
+
+    <!-- QR Pairing Dialog -->
+    <string name="qr_title">Secure QR Pairing</string>
+    <string name="qr_subtitle">One-time, 5-minute expiring token. Contains no raw private keys. Requires explicit approval on your primary device.</string>
+    <string name="qr_regenerate">Regenerate token</string>
+    <string name="qr_expires_in">Expires in %1$s</string>
+    <string name="qr_expired">Token expired</string>
+    <string name="qr_copy_token">Copy token</string>
+
+    <!-- Permissions -->
+    <string name="perm_camera_needed">Camera permission is required for video calls.</string>
+    <string name="perm_mic_needed">Microphone permission is required for audio calls and voice notes.</string>
+    <string name="perm_notif_needed">Notification permission enables incoming call alerts.</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_copy_id">Copy ID</string>
+    <string name="action_verify_qr">Verify QR</string>
+    <string name="status_none">None</string>
+</resources>

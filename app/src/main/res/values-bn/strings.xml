@@ -1,0 +1,185 @@
+<resources>
+    <string name="app_name">PrivateLink</string>
+    <string name="app_tagline">সম্পূর্ণ পিয়ার-টু-পিয়ার। ফোন নম্বর নেই। কোনো রিলে নেই।</string>
+
+    <!-- Navigation -->
+    <string name="nav_chats">চ্যাট</string>
+    <string name="nav_calls">কল</string>
+    <string name="nav_contacts">পরিচিতি</string>
+    <string name="nav_status">স্ট্যাটাস</string>
+    <string name="nav_settings">সেটিংস</string>
+
+    <!-- Onboarding -->
+    <string name="onboard_title">PrivateLink</string>
+    <string name="onboard_subtitle">সরাসরি WebRTC মেসেজিং, ভয়েস, ভিডিও এবং ফাইল ট্রান্সফার। আপনার গোপন কী এই ডিভাইসেই সুরক্ষিত থাকে।</string>
+    <string name="onboard_create_account">নতুন অ্যাকাউন্ট তৈরি করুন</string>
+    <string name="onboard_secret_login">গোপন কী দিয়ে লগইন করুন</string>
+    <string name="onboard_recover">অ্যাকাউন্ট রিকভার করুন</string>
+    <string name="onboard_qr_pair">মূল ডিভাইস থেকে পেয়ার করুন</string>
+    <string name="onboard_display_name">নাম (শুধুমাত্র এই ডিভাইসে)</string>
+    <string name="onboard_generate_id">১২-সংখ্যার কন্টাক্ট আইডি তৈরি করুন</string>
+    <string name="onboard_your_id">আপনার কন্টাক্ট আইডি</string>
+    <string name="onboard_save_secrets_title">আলাদা গোপন কীগুলো সংরক্ষণ করুন</string>
+    <string name="onboard_save_secrets_body">এগুলো অ্যাপের বাইরে নিরাপদে রাখুন। অথ সিক্রেট লগইন করে; রিকভারি সিক্রেট পরিচয় ফিরিয়ে আনে। কোনোটিই সার্ভারে পাঠানো হয় না।</string>
+    <string name="onboard_auth_secret">অ্যাকাউন্ট অথ সিক্রেট</string>
+    <string name="onboard_recovery_secret">রিকভারি সিক্রেট</string>
+    <string name="onboard_ack_checkbox">আমি দুটি সিক্রেটই নিরাপদে অফলাইনে সংরক্ষণ করেছি</string>
+    <string name="onboard_continue">PrivateLink শুরু করুন</string>
+    <string name="onboard_enter_contact_id">১২-সংখ্যার কন্টাক্ট আইডি</string>
+    <string name="onboard_enter_auth_secret">অ্যাকাউন্ট অথ সিক্রেট</string>
+    <string name="onboard_enter_recovery_secret">রিকভারি সিক্রেট</string>
+    <string name="onboard_pair_token_label">একবার ব্যবহারযোগ্য পেয়ারিং টোকেন</string>
+    <string name="onboard_approve_pair">পেয়ারিং অনুমোদন করুন</string>
+    <string name="onboard_back">ফিরে যান</string>
+    <string name="onboard_sign_in_submit">যাচাই করে খুলুন</string>
+    <string name="onboard_recover_submit">স্থানীয় কী পুনরুদ্ধার করুন</string>
+    <string name="onboard_error_invalid_id">সঠিক ১২-সংখ্যার কন্টাক্ট আইডি লিখুন।</string>
+    <string name="onboard_error_invalid_secret">সঠিক সিক্রেট কী লিখুন (ন্যূনতম ৩২ হেক্স অক্ষর)।</string>
+    <string name="onboard_error_name_required">একটি নাম লিখুন।</string>
+    <string name="onboard_error_invalid_token">পেয়ারিং টোকেনটি সঠিক নয়, মেয়াদোত্তীর্ণ বা ব্যবহৃত হয়েছে।</string>
+
+    <!-- Signaling Hard Gate Banner -->
+    <string name="signaling_unconfigured_title">সিগনালিং সার্ভার সেট করা হয়নি</string>
+    <string name="signaling_unconfigured_body">Render Signaling Server WebSocket URL-এর অপেক্ষায়। লোকাল ক্রিপ্টো, পরিচিতি ও চ্যাট ইতিহাস অফলাইনে কাজ করবে; অনলাইন কল ও উপস্থিতি স্থগিত আছে।</string>
+    <string name="signaling_configure_action">স্ট্যাটাস দেখুন</string>
+    <string name="signaling_status_unconfigured">URL-এর অপেক্ষায়</string>
+    <string name="signaling_status_disconnected">সংযোগ বিচ্ছিন্ন</string>
+    <string name="signaling_status_connecting">সংযোগ হচ্ছে</string>
+    <string name="signaling_status_connected">সংযুক্ত</string>
+
+    <!-- Chats -->
+    <string name="chats_title">চ্যাট</string>
+    <string name="chats_search_hint">মেসেজ বা পরিচিতি খুঁজুন</string>
+    <string name="chats_empty_title">এখনও কোনো সরাসরি চ্যাট নেই</string>
+    <string name="chats_empty_body">১২-সংখ্যার কন্টাক্ট আইডি যোগ করুন অথবা QR ফিঙ্গারপ্রিন্ট যাচাই করে এনক্রিপ্টেড P2P চ্যাট শুরু করুন।</string>
+    <string name="chats_new_chat">নতুন চ্যাট</string>
+    <string name="chat_message_hint">এনক্রিপ্টেড মেসেজ</string>
+    <string name="chat_send">পাঠান</string>
+    <string name="chat_attach_media">ছবি বা ভিডিও যুক্ত করুন</string>
+    <string name="chat_attach_file">ডকুমেন্ট যুক্ত করুন</string>
+    <string name="chat_record_voice">ভয়েস নোট</string>
+    <string name="chat_stop_voice">রেকর্ডিং বন্ধ করুন</string>
+    <string name="chat_copy">কপি</string>
+    <string name="chat_delete">মুছে ফেলুন</string>
+    <string name="chat_copied">ক্লিপবোর্ডে কপি হয়েছে</string>
+    <string name="chat_local_queued">স্থানীয়ভাবে সংরক্ষিত · সরাসরি P2P সংযোগের অপেক্ষায়</string>
+    <string name="chat_p2p_only_note">শুধুমাত্র এনক্রিপ্টেড Room DB-তে সংরক্ষিত। ক্লাউড সিঙ্ক নেই।</string>
+
+    <!-- Calls -->
+    <string name="calls_title">কল</string>
+    <string name="calls_empty_title">কোনো কল ইতিহাস নেই</string>
+    <string name="calls_empty_body">সরাসরি STUN-only অডিও, ভিডিও এবং স্ক্রিন শেয়ার কল এখানে দেখা যাবে।</string>
+    <string name="call_audio">অডিও কল</string>
+    <string name="call_video">ভিডিও কল</string>
+    <string name="call_screen_share">স্ক্রিন শেয়ার</string>
+    <string name="call_mute">মিউট</string>
+    <string name="call_unmute">আনমিউট</string>
+    <string name="call_speaker">স্পিকার</string>
+    <string name="call_bluetooth">ব্লুটুথ</string>
+    <string name="call_switch_camera">ক্যামেরা বদলান</string>
+    <string name="call_toggle_video">ক্যামেরা</string>
+    <string name="call_pip">ছোট করুন</string>
+    <string name="call_end">কল কাটুন</string>
+    <string name="call_accept">গ্রহণ করুন</string>
+    <string name="call_decline">প্রত্যাখ্যান করুন</string>
+    <string name="call_incoming_title">ইনকামিং P2P কল</string>
+    <string name="call_direct_dtls">DTLS-SRTP মিডিয়া এনক্রিপশন</string>
+    <string name="call_nat_notice">শুধুমাত্র STUN · Symmetric NAT সরাসরি UDP আটকালে কল ব্যর্থ হবে</string>
+    <string name="call_stats">স্ট্যাটস</string>
+    <string name="call_signaling_required">কল রিং করতে সিগনালিং সার্ভার URL প্রয়োজন</string>
+
+    <!-- Contacts -->
+    <string name="contacts_title">পরিচিতি</string>
+    <string name="contacts_search_hint">নাম বা ১২-সংখ্যার আইডি খুঁজুন</string>
+    <string name="contacts_add">পরিচিতি যোগ করুন</string>
+    <string name="contacts_edit">সম্পাদনা করুন</string>
+    <string name="contacts_delete">মুছে ফেলুন</string>
+    <string name="contacts_empty_title">কোনো পরিচিতি যোগ করা হয়নি</string>
+    <string name="contacts_empty_body">ফোন নম্বরের পরিবর্তে ১২-সংখ্যার কন্টাক্ট আইডি ব্যবহার করা হয়। নিরাপদে যোগাযোগ করতে বিশ্বস্ত পরিচিতি যোগ করুন।</string>
+    <string name="contact_verified">ফিঙ্গারপ্রিন্ট যাচাইকৃত</string>
+    <string name="contact_unverified">অযাচাইকৃত কী</string>
+    <string name="contact_mark_verified">যাচাইকৃত চিহ্নিত করুন</string>
+    <string name="contact_fingerprint">SHA-256 পরিচয় ফিঙ্গারপ্রিন্ট</string>
+    <string name="contact_notes">ব্যক্তিগত নোট</string>
+    <string name="contact_save">সংরক্ষণ করুন</string>
+    <string name="contact_qr_verify">QR ফিঙ্গারপ্রিন্ট</string>
+    <string name="contact_id_label">১২-সংখ্যার কন্টাক্ট আইডি</string>
+    <string name="contact_name_label">নাম / উপনাম</string>
+    <string name="contact_pubkey_label">পাবলিক Ed25519 কী (ঐচ্ছিক)</string>
+
+    <!-- File Transfer -->
+    <string name="transfer_title">P2P ফাইল ট্রান্সফার</string>
+    <string name="transfer_send_file">ফাইল পাঠান</string>
+    <string name="transfer_pause">বিরতি</string>
+    <string name="transfer_resume">চালু করুন</string>
+    <string name="transfer_cancel">বাতিল</string>
+    <string name="transfer_verified">SHA-256 যাচাইকৃত</string>
+    <string name="transfer_empty">কোনো সক্রিয় বা সাম্প্রতিক ফাইল ট্রান্সফার নেই।</string>
+    <string name="transfer_encrypted_chunk">AES-256-GCM চাঙ্ক · ব্যাকপ্রেশার নিয়ন্ত্রণ</string>
+
+    <!-- Status / Diagnostics / Security -->
+    <string name="status_title">নিরাপত্তা ও ডায়াগনস্টিকস</string>
+    <string name="status_my_identity">আমার পরিচয়</string>
+    <string name="status_p2p_badge">সরাসরি P2P যাচাইকৃত</string>
+    <string name="status_p2p_not_verified">সক্রিয় P2P সংযোগ নেই</string>
+    <string name="status_diagnostics">লাইভ কানেকশন ডায়াগনস্টিকস</string>
+    <string name="status_signaling_state">সিগনালিং অবস্থা</string>
+    <string name="status_auth_state">অথ অবস্থা (Ed25519 চ্যালেঞ্জ)</string>
+    <string name="status_peer_state">PeerConnectionState</string>
+    <string name="status_ice_gathering">IceGatheringState</string>
+    <string name="status_ice_connection">IceConnectionState</string>
+    <string name="status_data_channel">DataChannel.State</string>
+    <string name="status_candidate_pair">নির্বাচিত ক্যান্ডিডেট পেয়ার</string>
+    <string name="status_nat_mode">NAT ট্রাভার্সাল মোড</string>
+    <string name="status_nat_stun_only">শুধুমাত্র STUN (TURN রিলে নেই)</string>
+    <string name="status_fcm_state">বন্ধ অ্যাপ ওয়েকআপ (FCM)</string>
+    <string name="status_fcm_unconfigured">কনফিগার করা হয়নি (শুধু ফোরগ্রাউন্ড সার্ভিস)</string>
+    <string name="status_keystore_state">কী সংরক্ষণ</string>
+    <string name="status_failure_reason">সর্বশেষ ডায়াগনস্টিক বার্তা</string>
+    <string name="status_security_summary">ক্রিপ্টোগ্রাফিক নিরাপত্তা</string>
+    <string name="status_transfers_cta">ফাইল ট্রান্সফার</string>
+    <string name="status_qr_cta">পেয়ারিং QR দেখান</string>
+    <string name="status_ice_restart">ICE রিস্টার্ট পরীক্ষা</string>
+
+    <!-- Settings -->
+    <string name="settings_title">সেটিংস</string>
+    <string name="settings_language">ভাষা</string>
+    <string name="settings_lang_english">English</string>
+    <string name="settings_lang_bengali">বাংলা (Bengali)</string>
+    <string name="settings_appearance">থিম</string>
+    <string name="settings_theme_system">সিস্টেম</string>
+    <string name="settings_theme_light">লাইট</string>
+    <string name="settings_theme_dark">ডার্ক</string>
+    <string name="settings_signaling_section">সিগনালিং এন্ডপয়েন্ট</string>
+    <string name="settings_signaling_url_label">Render WebSocket URL</string>
+    <string name="settings_signaling_url_empty">সেট করা হয়নি — সার্ভার URL-এর অপেক্ষায়</string>
+    <string name="settings_signaling_url_note">Render WebSocket URL ও সঠিক JSON প্রোটোকল স্কিমা না দেওয়া পর্যন্ত সিগনালিং সংযোগ স্থগিত থাকবে।</string>
+    <string name="settings_security_section">নিরাপত্তা ও কী</string>
+    <string name="settings_rotate_keys">সেশন কী রোটেশন করুন</string>
+    <string name="settings_keys_rotated">HKDF-SHA-256 দিয়ে সেশন কী রোটেট হয়েছে</string>
+    <string name="settings_qr_pairing">ডিভাইস QR পেয়ারিং</string>
+    <string name="settings_clear_local_data">লক ও সাইন আউট</string>
+    <string name="settings_about_section">আর্কিটেকচার</string>
+    <string name="settings_pure_p2p_desc">ক্লাউড DB নেই · TURN রিলে নেই · ফোন নম্বর নেই · Keystore AES-256-GCM দিয়ে Room এনক্রিপ্টেড</string>
+    <string name="settings_fcm_note">অ্যাপ বন্ধ থাকলে ইনকামিং কলের জন্য পেলোড-মুক্ত FCM ওয়েকআপ পিং প্রয়োজন। google-services.json ছাড়া অ্যাপ সক্রিয় থাকলেই কল আসবে।</string>
+
+    <!-- QR Pairing Dialog -->
+    <string name="qr_title">সুরক্ষিত QR পেয়ারিং</string>
+    <string name="qr_subtitle">একবার ব্যবহারযোগ্য, ৫-মিনিট মেয়াদি টোকেন। কোনো গোপন কী থাকে না। মূল ডিভাইসে অনুমোদন প্রয়োজন।</string>
+    <string name="qr_regenerate">নতুন টোকেন তৈরি করুন</string>
+    <string name="qr_expires_in">মেয়াদ বাকি %1$s</string>
+    <string name="qr_expired">মেয়াদ শেষ</string>
+    <string name="qr_copy_token">টোকেন কপি করুন</string>
+
+    <!-- Permissions -->
+    <string name="perm_camera_needed">ভিডিও কলের জন্য ক্যামেরা অনুমতি প্রয়োজন।</string>
+    <string name="perm_mic_needed">অডিও কল ও ভয়েস নোটের জন্য মাইক্রোফোন অনুমতি প্রয়োজন।</string>
+    <string name="perm_notif_needed">ইনকামিং কল অ্যালার্টের জন্য নোটিফিকেশন অনুমতি প্রয়োজন।</string>
+    <string name="action_close">বন্ধ করুন</string>
+    <string name="action_cancel">বাতিল</string>
+    <string name="action_confirm">নিশ্চিত করুন</string>
+    <string name="action_delete">মুছে ফেলুন</string>
+    <string name="action_copy_id">আইডি কপি</string>
+    <string name="action_verify_qr">QR যাচাই</string>
+    <string name="status_none">নেই</string>
+</resources>
